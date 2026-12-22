@@ -90,8 +90,8 @@ Follow these steps:
 | `opencode-unlimited model <spec>` | Switch current directory to specified provider/model |
 | `opencode-unlimited model <target> <spec>` | Switch a session ID or folder to specified provider/model |
 | `opencode-unlimited clear [path]` | Strip stored `provider.free-limit` errors |
-| `opencode-unlimited verify` | Verify session database integrity |
-| `opencode-unlimited verify --fix` | Repair detected database inconsistencies |
+| `opencode-unlimited verify` | Verify session database integrity (incl. stale message seq counters) |
+| `opencode-unlimited verify --fix` | Repair detected inconsistencies, heal stale seq counters |
 | `opencode-unlimited status` | Full status: runtime, identity, plugin, network, and ledger |
 | `opencode-unlimited doctor` | Environment diagnostics (Node, SQLite, curl, service) |
 | `opencode-unlimited version` | Tool and detected OpenCode version |
@@ -168,6 +168,7 @@ SOCKS5 proxies automatically connect through a lightweight local proxy bridge. P
 - **Limit banner persists after running `clear`**: Restart the OpenCode client to reload session state from disk.
 - **`reset` reports `ip unchanged`**: Check your public IP after restarting the router or reconnecting to your VPN, proxy, or hotspot.
 - **Sessions command displays nothing for a directory**: Run `opencode-unlimited doctor` to check detected database paths. Directory matching is case-insensitive.
+- **Session wedged with `UNIQUE constraint failed: session_message.session_id, seq`**: OpenCode's per-session sequence counter (`event_sequence`) fell behind the stored messages (upstream opencode issue #53146). Run `opencode-unlimited verify --fix` to heal the counters, then restart the OpenCode client so the runners rehydrate the repaired values.
 
 ---
 

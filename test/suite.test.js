@@ -705,3 +705,60 @@ test("unblock runs the recovery reset and a live probe on a new address", () => 
     fs.rmSync(sb.root, { recursive: true, force: true });
   }
 });
+
+// ses_a1/ses_b1 each hold one message at seq 1 in the sandbox fixture.
+function seedStaleSeqCounters(sb) {
+  const db = new DatabaseSync(sb.dbPath);
+  db.exec(`
+    CREATE TABLE event_sequence (aggregate_id TEXT PRIMARY KEY, seq INTEGER NOT NULL, owner_id TEXT);
+    INSERT INTO event_sequence VALUES ('ses_a1', 0, NULL);
+    INSERT INTO event_sequence VALUES ('ses_b1', 1, NULL);
+  `);
+  db.close();
+}
+
+test("verify reports stale message sequence counters", () => {
+  const sb = makeSandbox();
+  try {
+    seedStaleSeqCounters(sb);
+    const res = child_process.spawnSync(process.execPath, [CLI, "verify"], { env: sb.env, encoding: "utf8" });
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+    assert.ok(res.stdout.includes("stale message sequence counters: 2"), res.stdout);
+    assert.ok(res.stdout.includes("run with --fix"), res.stdout);
+  } finally {
+    fs.rmSync(sb.root, { recursive: true, force: true });
+  }
+});
+
+test("verify --fix heals stale counters above the occupied range", () => {
+  const sb = makeSandbox();
+  try {
+    seedStaleSeqCounters(sb);
+    const fix = child_process.spawnSync(process.execPath, [CLI, "verify", "--fix"], { env: sb.env, encoding: "utf8" });
+    assert.equal(fix.status, 0, fix.stderr || fix.stdout);
+    assert.ok(fix.stdout.includes("stale message sequence counters: 2 (fixed 2)"), fix.stdout);
+    const db = new DatabaseSync(sb.dbPath);
+    const counters = JSON.parse(JSON.stringify(db.prepare("select aggregate_id, seq from event_sequence order by aggregate_id").all()));
+    db.close();
+    assert.deepEqual(counters, [
+      { aggregate_id: "ses_a1", seq: 2 },
+      { aggregate_id: "ses_b1", seq: 2 },
+    ]);
+    const again = child_process.spawnSync(process.execPath, [CLI, "verify"], { env: sb.env, encoding: "utf8" });
+    assert.equal(again.status, 0, again.stderr || again.stdout);
+    assert.ok(!again.stdout.includes("stale message sequence counters"), again.stdout);
+  } finally {
+    fs.rmSync(sb.root, { recursive: true, force: true });
+  }
+});
+
+test("verify ignores databases without an event_sequence table", () => {
+  const sb = makeSandbox();
+  try {
+    const res = child_process.spawnSync(process.execPath, [CLI, "verify"], { env: sb.env, encoding: "utf8" });
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+    assert.ok(!res.stdout.includes("stale message sequence counters"), res.stdout);
+  } finally {
+    fs.rmSync(sb.root, { recursive: true, force: true });
+  }
+});

@@ -734,7 +734,7 @@ function cmdHelp() {
   info("model <path> <spec>  switch a session id or a whole folder");
   info("reid <id|path>       mint fresh session ids, keep every message");
   info("clear [path]         strip stored free-limit errors");
-  info("verify [--fix]       check sessions decode, no dangling state");
+  info("verify [--fix]       session integrity check; --fix heals stale message seq counters");
   info("");
   info("install              register PATH, install the slash command");
   info("status               runtime, identity, network, bucket");

@@ -1815,7 +1815,7 @@ function Cmd-Help {
     Write-Info "model <path> <spec>  switch a session id or a whole folder"
     Write-Info "reid <id|path>       mint fresh session ids, keep every message"
     Write-Info "clear [path]         strip stored free-limit errors"
-    Write-Info "verify [-fix]        check sessions decode, no dangling state"
+    Write-Info "verify [-fix]        session integrity check; -fix heals stale message seq counters"
     Write-Info ""
     Write-Info "install              register PATH, install the slash command"
     Write-Info "status               runtime, identity, network, bucket"
