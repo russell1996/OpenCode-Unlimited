@@ -36,8 +36,7 @@ $required = @(
     (Join-Path $root "lib\session-reid.js"),
     (Join-Path $root "lib\identity.js"),
     (Join-Path $root "lib\egress.js"),
-    (Join-Path $root "lib\model-switch.js"),
-    (Join-Path $root "lib\tor.js")
+    (Join-Path $root "lib\model-switch.js")
 )
 foreach ($file in $required) {
     if (-not (Test-Path $file)) { Bad "missing build artifact: $file" }

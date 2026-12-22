@@ -11,7 +11,7 @@
     "node": ">=22.5.0"
   },
   "scripts": {
-    "test": "node --check bin/opencode-unlimited && node --check plugins/unlimited-shield.js && node --check lib/proxy-bridge.js && node --check lib/oc-info.js && node --check lib/db-tools.js && node --check lib/session-reid.js && node --check lib/identity.js && node --check lib/egress.js && node --check lib/model-switch.js && node --check lib/tor.js && node --test test/suite.test.js",
+    "test": "node --check bin/opencode-unlimited && node --check plugins/unlimited-shield.js && node --check lib/proxy-bridge.js && node --check lib/oc-info.js && node --check lib/db-tools.js && node --check lib/session-reid.js && node --check lib/identity.js && node --check lib/egress.js && node --check lib/model-switch.js && node --test test/suite.test.js",
     "test:stress": "node --test test/stress.test.js",
     "doctor": "node bin/opencode-unlimited doctor"
   },

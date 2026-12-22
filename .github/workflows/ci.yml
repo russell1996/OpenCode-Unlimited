@@ -29,7 +29,6 @@ jobs:
           ./bin/opencode-unlimited version
           ./bin/opencode-unlimited doctor
           ./bin/opencode-unlimited identity show
-          ./bin/opencode-unlimited tor status
 
   check-macos:
     runs-on: macos-latest
@@ -58,7 +57,6 @@ jobs:
           HOME="$FAKE_HOME" XDG_CONFIG_HOME="$FAKE_HOME/.config" XDG_DATA_HOME="$FAKE_HOME/.local/share" "$FAKE_HOME/.local/bin/opencode-unlimited" help
           HOME="$FAKE_HOME" XDG_CONFIG_HOME="$FAKE_HOME/.config" XDG_DATA_HOME="$FAKE_HOME/.local/share" "$FAKE_HOME/.local/bin/opencode-unlimited" version
           HOME="$FAKE_HOME" XDG_CONFIG_HOME="$FAKE_HOME/.config" XDG_DATA_HOME="$FAKE_HOME/.local/share" "$FAKE_HOME/.local/bin/opencode-unlimited" doctor
-          HOME="$FAKE_HOME" XDG_CONFIG_HOME="$FAKE_HOME/.config" XDG_DATA_HOME="$FAKE_HOME/.local/share" "$FAKE_HOME/.local/bin/opencode-unlimited" tor status
           HOME="$FAKE_HOME" XDG_CONFIG_HOME="$FAKE_HOME/.config" XDG_DATA_HOME="$FAKE_HOME/.local/share" "$FAKE_HOME/.local/bin/opencode-unlimited" uninstall
           rm -rf "$FAKE_HOME"
 

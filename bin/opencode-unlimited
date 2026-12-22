@@ -12,13 +12,12 @@ const identity = require("../lib/identity.js");
 const egress = require("../lib/egress.js");
 const sessionReid = require("../lib/session-reid.js");
 const modelSwitch = require("../lib/model-switch.js");
-const torMod = require("../lib/tor.js");
 
 const TOOL_VERSION = "1.0.2";
 const DEFAULT_MODEL = "deepseek-v4.1-flash-free";
 const DEFAULT_BRIDGE_PORT = 8899;
 const GATEWAY = "https://opencode.ai/inference/openai/v1/chat/completions";
-const TRACE_URL = "https://cloudflare.com/cdn-cgi/trace";
+const TRACE_URL = "https://opencode.ai/cdn-cgi/trace";
 
 const scriptDir = __dirname;
 const rootDir = path.resolve(scriptDir, "..");
@@ -123,7 +122,7 @@ function writeJson(file, data) {
   fs.writeFileSync(file, JSON.stringify(data, null, 2) + "\n", "utf8");
 }
 
-function getConfig() {
+function getConfig(dry = false) {
   const cfg = {
     pluginPath: pluginFile,
     model: DEFAULT_MODEL,
@@ -141,6 +140,18 @@ function getConfig() {
   const saved = readJson(stateFile);
   if (saved && typeof saved === "object") {
     Object.assign(cfg, saved);
+  }
+  // Upgrade configurations from the removed routing mode.
+  if (cfg.ipMode === "tor") {
+    cfg.proxy = "";
+    cfg.ipMode = "manual";
+    cfg.lastIp = "";
+    if (!dry) {
+      stopBridge();
+      applyProxy(cfg);
+      restartService();
+      saveConfig(cfg);
+    }
   }
   return cfg;
 }
@@ -414,14 +425,6 @@ function applyProxy(cfg) {
 }
 
 async function invokeEgressRotation(cfg, avoidIp = "", dry = false) {
-  if (cfg.ipMode === "tor") {
-    if (dry) {
-      info("would rotate tor exit circuit");
-      return;
-    }
-    await rotateTorRoute(cfg, avoidIp);
-    return;
-  }
   const pool = Array.isArray(cfg.proxyPool) ? cfg.proxyPool.filter((p) => /^(socks5h?|https?):\/\//i.test(p)) : [];
   if (!pool.length) {
     if (cfg.proxy) {
@@ -433,7 +436,7 @@ async function invokeEgressRotation(cfg, avoidIp = "", dry = false) {
       return;
     }
     info("manual mode, no proxy configured");
-    info("change the network yourself, or load a pool: opencode-unlimited proxy pool add socks5://host:port");
+    info("restart your router or change your network manually");
     return;
   }
 
@@ -474,7 +477,7 @@ function installSlashCommands() {
   const tail = "\n\nAnswer with one short line about what the output above reported. No more.";
   const defs = {
     "opencode-unlimited": { args: "status", desc: "OpenCode free-tier helper - identity, egress block, reset clock" },
-    "opencode-unlimited:reset": { args: "reset", desc: "new device identity, new session ids, clear stuck errors; pass a folder" },
+    "opencode-unlimited:reset": { args: "reset", desc: "new device identity, new session ids, clear stuck errors and the egress ledger; pass a folder" },
     "opencode-unlimited:identity": { args: "identity", desc: "show, rotate or restore the virtual device identity" },
     "opencode-unlimited:block": { args: "block", desc: "egress blocks seen today and which are spent" },
     "opencode-unlimited:usage": { args: "usage", desc: "daily free bucket state and the reset clock" },
@@ -615,15 +618,32 @@ function invokeReidPath(target, dry = false, args = []) {
 }
 
 function testLimitOutput(text = "") {
-  return /FreeUsageLimit|Free usage limit|free messages|free tier/i.test(text);
+  return /FreeUsageLimit|provider\.free-limit|Free usage limit (?:reached|exceeded)|you've used today's free messages/i.test(text);
 }
 
-function invokeAppProbe(directory = "") {
+function parseProbeResult(text, status, model) {
+  const events = [];
+  for (const line of text.split(/\r?\n/)) {
+    try { events.push(JSON.parse(line)); } catch { /* non-JSON output */ }
+  }
+  const error = events.find((event) => event?.type === "error")?.error;
+  if (error?.type === "provider.free-limit" || testLimitOutput(text)) {
+    return { ok: false, blocked: true, reason: "server refused the message", model,
+      retryAfter: Math.ceil(Number(error?.retryAfterMs || 0) / 1000) };
+  }
+  const reply = events.filter((event) => event?.type === "text").map((event) => event.part?.text || "").join("").trim();
+  if (status === 0 && !error && /^ok[.!]?$/i.test(reply || text.trim())) {
+    return { ok: true, blocked: false, reason: "app answered", model };
+  }
+  return { ok: false, blocked: false, reason: error?.type || "no confirmed answer", model };
+}
+
+function invokeAppProbe(directory = "", preferredModel = "") {
   const exe = ocInfo.findExe();
   if (!exe) return { ok: false, blocked: false, reason: "opencode binary not found" };
   const cfg = getConfig();
   const infoData = getOpenCodeInfo();
-  let model = cfg.model || DEFAULT_MODEL;
+  let model = preferredModel.startsWith("opencode/") ? preferredModel : cfg.model || DEFAULT_MODEL;
   if (model.includes("/")) model = model.split("/").pop();
   const freeModels = infoData.freeModels || [];
   if (freeModels.length > 0 && !freeModels.includes(model) && infoData.freeModel) {
@@ -640,25 +660,16 @@ function invokeAppProbe(directory = "") {
   }
 
   try {
-    const out = child_process.execFileSync(exe, ["run", "-m", fullModel, "reply with exactly: ok"], {
+    const out = child_process.execFileSync(exe, ["run", "--archived", "--format", "json", "-m", fullModel, "Reply with exactly OK."], {
       cwd: work,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
       timeout: 30000,
     });
-    if (testLimitOutput(out)) {
-      return { ok: false, blocked: true, reason: "app refused on free limit", model: fullModel };
-    }
-    if (/\bok\b/i.test(out)) {
-      return { ok: true, blocked: false, reason: "app answered", model: fullModel };
-    }
-    return { ok: false, blocked: false, reason: "app did not answer", model: fullModel };
+    return parseProbeResult(out, 0, fullModel);
   } catch (err) {
-    const combined = `${err.stdout || ""} ${err.stderr || ""} ${err.message || ""}`;
-    if (testLimitOutput(combined)) {
-      return { ok: false, blocked: true, reason: "app refused on free limit", model: fullModel };
-    }
-    return { ok: false, blocked: false, reason: err.message, model: fullModel };
+    const combined = `${err.stdout || ""}\n${err.stderr || ""}`;
+    return parseProbeResult(combined, err.status, fullModel);
   } finally {
     if (throwaway) {
       try { fs.rmSync(work, { recursive: true, force: true }); } catch {}
@@ -671,13 +682,14 @@ function invokeAppProbe(directory = "") {
 function cmdHelp() {
   step("opencode-unlimited <command>");
   step("");
-  info("reset [path]         new device id, new session ids, clear errors");
+  info("reset [path]         new device id, new session ids, clear errors and today's egress ledger");
   info("reset [path] --dry   show what the session re-id would touch");
   info("identity [rotate]    show or rotate the virtual device identity");
   info("identity restore     drop the virtual identity, system files never touched");
   info("block                egress blocks seen today, and which are spent");
-  info("block check          is the address you are on now still usable");
-  info("usage                free check of the meter and the reset clock");
+  info("block check          show current address and stored refusals");
+  info("usage                read the network and stored server responses");
+  info("audit                diagnose IP and stored server refusals");
   info("sessions [path]      list sessions and their ids for a folder");
   info("model                list providers and free models you can switch to");
   info("model <spec>         switch this folder to provider/model[#variant]");
@@ -697,7 +709,6 @@ function cmdHelp() {
   info("proxy pool add <url> queue proxies for reset to cycle through");
   info("proxy pool clear     empty the pool, upstream left as is");
   info("proxy next           jump to the next pooled proxy now");
-  info("tor on|off|rotate    onion routing via local Tor (no VPN needed)");
   info("warp on|off|rotate   Cloudflare WARP path (optional)");
   info("run <args...>        run opencode, rotate on free-limit");
   info("uninstall            remove plugin, slash commands, state");
@@ -748,7 +759,6 @@ function cmdInstall(args = []) {
 function cmdUninstall() {
   step("==> uninstalling opencode-unlimited");
   stopBridge();
-  torMod.cleanup();
   setPluginEnabled(false);
   try { if (fs.existsSync(pluginFile)) fs.unlinkSync(pluginFile); } catch {}
   try { if (fs.existsSync(pluginFile + ".disabled")) fs.unlinkSync(pluginFile + ".disabled"); } catch {}
@@ -832,6 +842,39 @@ function cmdIdentity(args = []) {
   info("system files: not touched");
 }
 
+function readFreeLimitReport(args = []) {
+  const dbPath = getDatabasePath(args);
+  if (!dbPath) return null;
+  try {
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try { return dbTools.freeLimitReport(db); } finally { db.close(); }
+  } catch {
+    return null;
+  }
+}
+
+function showFreeLimitReport(report, answeredAt = "") {
+  step("\nserver refusal history");
+  if (!report) {
+    warn("OpenCode message database could not be inspected");
+    return;
+  }
+  if (!report.latest) {
+    info("no stored free-limit responses found; current quota is unverified");
+    return;
+  }
+  const latest = report.latest;
+  warn(`stored free-limit error rows: ${report.count}`);
+  info(`last refusal: HTTP ${latest.status}${latest.at ? " at " + new Date(latest.at).toLocaleString() : ""}`);
+  if (latest.model) info(`model: ${latest.model}`);
+  if (latest.retryAt) {
+    const minutes = Math.max(0, Math.ceil((latest.retryAt - Date.now()) / 60000));
+    info(`server suggested retry: ${new Date(latest.retryAt).toLocaleString()}${minutes ? ` (in ${minutes} min)` : " (time elapsed)"}`);
+  }
+  info("this is a stored server response; the request's egress IP is not recorded by OpenCode");
+  if (Date.parse(answeredAt) > latest.at) ok("a later request on the current address answered successfully");
+}
+
 async function cmdBlock(args = []) {
   if (args.includes("clear") || args.includes("--clear")) {
     egress.save({ day: egress.utcDay(), addresses: {} });
@@ -849,34 +892,41 @@ async function cmdBlock(args = []) {
     const data = egress.check({ ip });
     step(`==> ${ip}  block ${data ? data.block : "?"}`);
     if (data && data.spent) {
-      warn("SPENT - refused today, dead until 00:00 UTC");
-      info("change the address, or switch model");
+      warn("a refusal was previously recorded for this address block");
+      if (data.resetAt) info(`recorded retry time: ${new Date(data.resetAt).toLocaleString()}`);
+    } else if (data?.lastStatus === 200) {
+      ok("last recorded request on this address answered (HTTP 200)");
     } else {
-      ok("no refusal recorded today on this block");
+      info("no refusal in the local address ledger; current quota is unverified");
     }
+    showFreeLimitReport(readFreeLimitReport(args), data?.lastStatus === 200 ? data.lastResponseAt : "");
     return;
   }
 
   const data = egress.show();
   step(`==> egress blocks seen today (${data.total}, spent ${data.spent})`);
-  info("the meter keys on the block, an ipv4 address or an ipv6 /64");
+  info("local observations grouped by IPv4 address or IPv6 /64");
   for (const row of data.blocks || []) {
-    const state = row.spent ? "SPENT" : "open ";
+    const state = row.spent ? "REFUSED" : row.open ? "ANSWERED" : "UNKNOWN";
     info(`${row.block.padEnd(24)} ${state}  open=${row.open} refused=${row.refused}  last=${row.lastStatus}`);
   }
-  const minutes = Math.floor(data.secondsToReset / 60);
-  step("");
-  info(`reset at 00:00 UTC, in ${minutes} minutes`);
+  showFreeLimitReport(readFreeLimitReport(args));
 }
 
-async function cmdUsage(args = []) {
+async function cmdUsage(args = [], recordIp = true) {
   const cfg = getConfig();
   const deep = args.includes("-check") || args.includes("--check") || args.includes("-live") || args.includes("--live");
   step("==> free tier check");
   const ip = await getEgressIp(cfg.proxy, true);
   info(`egress ip : ${ip || "unknown"}`);
-  cfg.lastIp = ip;
-  saveConfig(cfg);
+  info(`route     : ${cfg.proxy ? cfg.ipMode : "manual / direct"}`);
+  if (cfg.lastIp && cfg.lastIp !== "unavailable" && ip !== "unavailable") {
+    info(`last saved IP: ${cfg.lastIp} (${ip === cfg.lastIp ? "unchanged" : "changed"})`);
+  }
+  if (recordIp && ip && ip !== "unavailable") {
+    cfg.lastIp = ip;
+    saveConfig(cfg);
+  }
 
   const ledger = egress.show();
   let row = null;
@@ -893,40 +943,46 @@ async function cmdUsage(args = []) {
   if (row) {
     info(`block     : ${row.block}`);
     if (row.spent) {
-      warn(`SPENT - a refusal was recorded today (HTTP ${row.lastStatus})`);
-      info("the meter is per egress block, every session on this address shares it");
-      info("change the address, or switch model, or wait for the reset");
+      warn(`local ledger recorded a refusal (HTTP ${row.lastStatus})`);
+      if (row.resetAt) info(`recorded retry time: ${new Date(row.resetAt).toLocaleString()}`);
+    } else if (row.lastStatus === 200) {
+      ok("last recorded request on this address answered (HTTP 200)");
+      if (row.lastResponseAt) info(`last response: ${new Date(row.lastResponseAt).toLocaleString()}`);
     } else {
-      ok("no refusal recorded today on this block");
+      info("no active refusal in the local address ledger");
       if (row.open > 0) info(`${row.open} answered requests seen today`);
+      info("current quota is unverified");
     }
   } else {
     info(`block     : ${ip || "unknown"}`);
-    warn("nothing recorded today on this block");
-    info("a refusal gets logged here the next time the app reports one");
+    info("no local address observation; current quota is unverified");
   }
+
+  const report = readFreeLimitReport(args);
+  showFreeLimitReport(report, row?.lastStatus === 200 ? row.lastResponseAt : "");
 
   if (deep) {
     step("");
     step("app check");
-    info("this opens a throwaway session and spends one real message");
-    const app = invokeAppProbe();
+    info("this attempts one real message using the selected free model");
+    const app = invokeAppProbe("", report?.latest?.model || "");
+    if (app.model) info(`probe model: ${app.model}`);
     if (app.ok) {
-      egress.record({ ip, status: 200, retryAfter: 0 });
+      if (ip && ip !== "unavailable") egress.record({ ip, status: 200, retryAfter: 0 });
       ok("OPEN - the app answered on this connection");
     } else if (app.blocked) {
-      egress.record({ ip, status: 429, retryAfter: 0 });
-      bad("BLOCKED - the app itself was refused on this connection");
+      if (ip && ip !== "unavailable") egress.record({ ip, status: 429, retryAfter: app.retryAfter || 0 });
+      bad("HTTP 429 - the server refused the probe");
+      process.exitCode = 1;
+      showFreeLimitReport(readFreeLimitReport(args));
     } else {
       warn(`unconfirmed - ${app.reason}`);
+      process.exitCode = 2;
     }
   }
 
-  const midnight = egress.nextMidnightUtc();
-  const wait = Math.max(0, Math.floor((midnight - Date.now()) / 60000));
   step("");
-  info(`reset : ${new Date(midnight).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })} local   in ${wait} minutes`);
-  info("skip the meter entirely: opencode-unlimited model");
+  info("use usage --check to test a real request or model to select an available provider");
 }
 
 function cmdClear(args = []) {
@@ -940,8 +996,8 @@ function cmdClear(args = []) {
     info("scope: every session");
     removeStuckErrors("", args);
   }
-  info("the banner comes from stored error rows, not from the server");
-  info("if a new prompt still fails, your egress ip is still on the spent bucket");
+  info("clearing stored error rows only updates local history");
+  info("new HTTP 429 responses come from the provider; run opencode-unlimited audit");
 }
 
 function cmdVerify(args = []) {
@@ -1160,7 +1216,7 @@ function cmdModel(args = []) {
     info(`sessions changed: ${(res.changed || []).length}`);
     step("");
     if (res.applied?.providerID === "opencode") {
-      warn("opencode models are metered per egress address, this keeps the daily wall");
+      warn("this model is subject to OpenCode provider limits");
     } else {
       ok("this pipe is not metered by the opencode free wall");
     }
@@ -1175,13 +1231,16 @@ function cmdModel(args = []) {
 async function cmdReset(args = []) {
   const dry = args.includes("-Dry") || args.includes("--dry");
   const keepIds = args.includes("-KeepIds") || args.includes("--keep-ids");
-  step(dry ? "==> reset (dry run, nothing is written)" : "==> reset");
+  step(dry ? "==> reset (dry run, no session changes)" : "==> reset");
 
-  const cfg = getConfig();
+  const cfg = getConfig(dry);
   const rawTarget = getPathArg(args);
   const target = rawTarget ? resolveUserPath(rawTarget) : "";
   const ipBefore = await getEgressIp(cfg.proxy, true);
   info(`egress ip before: ${ipBefore || "unknown"}`);
+  const manual = !cfg.proxy && (!Array.isArray(cfg.proxyPool) || !cfg.proxyPool.length);
+  const previousIp = manual ? cfg.lastIp : ipBefore;
+  const previousRefusal = readFreeLimitReport(args);
 
   step("");
   step("[1/6] device identity");
@@ -1223,8 +1282,11 @@ async function cmdReset(args = []) {
   await new Promise((r) => setTimeout(r, 1000));
   const ipAfter = await getEgressIp(cfg.proxy, true);
   if (dry) {
+    info("ledger would be cleared for today");
     info(`ip now: ${ipAfter || "unknown"}, nothing recorded`);
   } else {
+    egress.clear();
+    ok("egress ledger cleared for today");
     if (ipAfter && ipAfter !== "unavailable") {
       cfg.lastIp = ipAfter;
       saveConfig(cfg);
@@ -1232,11 +1294,11 @@ async function cmdReset(args = []) {
     }
     if (!ipAfter || ipAfter === "unavailable") {
       warn("egress ip unknown");
-    } else if (ipAfter === ipBefore) {
+    } else if (!previousIp || previousIp === "unavailable") {
+      ok(`current egress ip: ${ipAfter}`);
+    } else if (ipAfter === previousIp) {
       warn(`ip unchanged: ${ipAfter}`);
-      info("the meter follows the egress block, not the project, the session or the device");
-      info("if a refusal was logged today, this block stays spent until 00:00 UTC");
-      info("change the connection, or switch model to leave the meter behind");
+      info("the router may have retained the same public IP");
     } else {
       ok(`new egress ip: ${ipAfter}`);
     }
@@ -1248,16 +1310,24 @@ async function cmdReset(args = []) {
     info("skipped in a dry run");
   } else {
     const dbOverride = getDbOverride(args);
-    cmdVerify(dbOverride ? ["--fix", "--db", dbOverride] : ["--fix"]);
-    info("sessions and messages untouched");
+    cmdVerify(dbOverride ? ["--db", dbOverride] : []);
+    info("database check complete");
   }
 
   step("");
-  const midnight = egress.nextMidnightUtc();
-  if (dry) ok("dry run complete, nothing was written");
-  else ok("reset complete");
-  info(`quota resets at ${new Date(midnight).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })} local, 00:00 UTC`);
-  info("switch model to skip the meter: opencode-unlimited model provider/model");
+  if (dry) ok("dry run complete, no session changes were applied");
+  else ok("local reset complete; server quota is unverified");
+  if (!dry && previousRefusal && previousRefusal.latest) {
+    const latest = previousRefusal.latest;
+    info(`last server refusal before this reset: HTTP ${latest.status}${latest.at ? " at " + new Date(latest.at).toLocaleString() : ""}`);
+    if (latest.retryAt) info(`server suggested retry: ${new Date(latest.retryAt).toLocaleString()}`);
+  }
+  const after = readFreeLimitReport(args);
+  if (!dry && target && after && after.count > 0) {
+    info(`${after.count} stored response${after.count === 1 ? "" : "s"} remain outside this scope; opencode-unlimited clear wipes all of them`);
+  }
+  showFreeLimitReport(after);
+  info("use usage --check to test a real request or model to select an available provider");
 }
 
 function showProxyPool(cfg) {
@@ -1392,125 +1462,6 @@ function getWarpCli() {
   }
 }
 
-async function ensureTorReady() {
-  const existing = await torMod.detectRunning();
-  if (existing.running) return existing;
-  const bin = torMod.findTorBinary();
-  if (!bin) {
-    bad("tor binary not found");
-    info(torMod.installHint());
-    return null;
-  }
-  info("starting tor (first bootstrap can take up to 45s)...");
-  try {
-    const state = await torMod.startManaged({
-      onProgress: (b) => info(`tor bootstrap: ${b.progress}% (${b.summary || "connecting"})`),
-    });
-    ok(`tor ready (${state.mode}, socks5 127.0.0.1:${state.socksPort})`);
-    return state;
-  } catch (err) {
-    bad(`tor failed to start: ${err.message}`);
-    return null;
-  }
-}
-
-async function rotateTorRoute(cfg, avoidIp = "") {
-  const state = await ensureTorReady();
-  if (!state) return false;
-  if (state.controlPort) {
-    await torMod.sendNewnym(state.controlPort, state.cookieFile);
-  }
-  for (let attempt = 1; attempt <= 5; attempt++) {
-    const url = torMod.torUrl(state.host, state.socksPort, `r${attempt}`);
-    cfg.proxy = url;
-    cfg.ipMode = "tor";
-    saveConfig(cfg);
-    if (!applyProxy(cfg)) {
-      await new Promise((r) => setTimeout(r, 1000));
-      continue;
-    }
-    restartService();
-    await new Promise((r) => setTimeout(r, 800));
-    const ip = await getEgressIp(url, true);
-    if (!ip || ip === "unavailable") {
-      warn(`tor exit ip unavailable (attempt ${attempt}/5), retrying`);
-      continue;
-    }
-    if (avoidIp && ip === avoidIp) {
-      warn(`same tor exit ip: ${ip} (attempt ${attempt}/5), rotating circuit`);
-      if (state.controlPort) await torMod.sendNewnym(state.controlPort, state.cookieFile);
-      continue;
-    }
-    const check = egress.check({ ip });
-    if (check && check.spent) {
-      warn(`tor exit ip ${ip} already spent today (attempt ${attempt}/5), rotating circuit`);
-      if (state.controlPort) await torMod.sendNewnym(state.controlPort, state.cookieFile);
-      continue;
-    }
-    ok(`tor egress -> ${ip}`);
-    return true;
-  }
-  warn("could not verify a fresh tor exit ip; try running: opencode-unlimited tor rotate");
-  return false;
-}
-
-async function cmdTor(args = []) {
-  const cfg = getConfig();
-  const sub = (args[0] || "status").toLowerCase();
-  switch (sub) {
-    case "on": {
-      const state = await ensureTorReady();
-      if (!state) return;
-      const url = torMod.torUrl(state.host, state.socksPort, "on");
-      cfg.proxy = url;
-      cfg.ipMode = "tor";
-      if (!applyProxy(cfg)) {
-        cfg.proxy = "";
-        cfg.ipMode = "manual";
-        saveConfig(cfg);
-        return;
-      }
-      saveConfig(cfg);
-      restartService();
-      await new Promise((r) => setTimeout(r, 800));
-      const ip = await getEgressIp(url, true);
-      ok(`tor mode on (${state.mode} 127.0.0.1:${state.socksPort}) -> ${ip}`);
-      break;
-    }
-    case "off": {
-      stopBridge();
-      const stopped = torMod.stopManaged();
-      if (stopped) ok("managed tor stopped");
-      cfg.proxy = "";
-      cfg.ipMode = "manual";
-      saveConfig(cfg);
-      applyProxy(cfg);
-      restartService();
-      ok("tor mode off, direct egress");
-      break;
-    }
-    case "rotate": {
-      const before = cfg.ipMode === "tor" ? await getEgressIp(cfg.proxy, true) : "";
-      await rotateTorRoute(cfg, before === "unavailable" ? "" : before);
-      break;
-    }
-    default: {
-      const st = await torMod.status();
-      step("==> tor status");
-      info(`binary     : ${st.binary || "not found (" + st.installHint + ")"}`);
-      info(`daemon     : ${st.running ? `${st.mode} (127.0.0.1:${st.socksPort})` : "stopped"}`);
-      if (st.bootstrap && st.bootstrap.progress) {
-        info(`bootstrap  : ${st.bootstrap.progress}%`);
-      }
-      info(`ipMode     : ${cfg.ipMode}`);
-      if (cfg.ipMode === "tor" && cfg.proxy) {
-        info(`egress ip  : ${await getEgressIp(cfg.proxy)}`);
-      }
-      break;
-    }
-  }
-}
-
 async function cmdWarp(args = []) {
   const warp = getWarpCli();
   if (!warp) {
@@ -1603,6 +1554,7 @@ async function cmdRun(args = []) {
     bad("usage: opencode-unlimited run <opencode args>");
     return 1;
   }
+  getConfig();
   const exe = ocInfo.findExe();
   for (let attempt = 1; attempt <= 3; attempt++) {
     const res = await runStreaming(exe, args);
@@ -1612,9 +1564,7 @@ async function cmdRun(args = []) {
       const ip = await getEgressIp(cfg.proxy, true);
       if (ip && ip !== "unavailable") egress.record({ ip, status: 429, retryAfter: 0 });
       identity.rotate();
-      if (cfg.ipMode === "tor") {
-        await rotateTorRoute(cfg, ip === "unavailable" ? "" : ip);
-      } else if (Array.isArray(cfg.proxyPool) && cfg.proxyPool.length > 0) {
+      if (Array.isArray(cfg.proxyPool) && cfg.proxyPool.length > 0) {
         await invokeEgressRotation(cfg, ip === "unavailable" ? "" : ip);
       } else if (cfg.proxy) {
         applyProxy(cfg);
@@ -1626,7 +1576,7 @@ async function cmdRun(args = []) {
     return res.status;
   }
   bad("still limited after 3 attempts");
-  info("the meter follows the egress block, change the connection and run: opencode-unlimited usage");
+  info("the provider refused the requests; run: opencode-unlimited audit");
   return 1;
 }
 
@@ -1676,20 +1626,18 @@ async function cmdStatus() {
   }
   const warp = getWarpCli();
   info(`warp-cli   : ${warp || "not installed (optional)"}`);
-  const torState = await torMod.status();
-  info(`tor        : ${torState.running ? `${torState.mode} (127.0.0.1:${torState.socksPort})` : torState.installed ? "installed (stopped)" : "not installed (optional)"}`);
 
   step("");
   step("egress ledger");
   const ledger = egress.show();
   if (ledger) {
     info(`today       : ${ledger.day}   blocks seen ${ledger.total}   spent ${ledger.spent}`);
-    const minutes = Math.floor(ledger.secondsToReset / 60);
-    info(`next reset  : 00:00 UTC, in ${minutes} minutes`);
+    info("this ledger contains local observations only");
   } else {
     warn("ledger unreadable");
   }
-  info("details     : opencode-unlimited usage");
+  info("details     : opencode-unlimited audit");
+  showFreeLimitReport(readFreeLimitReport());
 }
 
 async function cmdDoctor() {
@@ -1776,14 +1724,14 @@ async function main() {
     case "usage":
       await cmdUsage(rest);
       break;
+    case "audit":
+      await cmdUsage(rest, false);
+      break;
     case "status":
       await cmdStatus();
       break;
     case "proxy":
       await cmdProxy(rest);
-      break;
-    case "tor":
-      await cmdTor(rest);
       break;
     case "warp":
       await cmdWarp(rest);

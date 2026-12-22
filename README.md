@@ -1,6 +1,6 @@
 # OpenCode-Unlimited
 
-Manage and bypass OpenCode's daily free-message limit from the command line: monitor meter usage, clear stale limit error banners, rotate local device identity, switch providers, and automatically route through fresh network exits.
+Diagnose OpenCode free-model access from the command line, inspect recent provider refusals, check the current connection, clear stored limit error banners and switch providers.
 
 Supports **Linux**, **macOS**, and **Windows**.
 
@@ -36,7 +36,6 @@ Restart your terminal after installation so `opencode-unlimited` is available on
 ### Requirements
 - **Node.js 22.5+** (uses Node's native SQLite engine `node:sqlite`)
 - **OpenCode CLI**
-- **Tor** (optional, required only for `opencode-unlimited tor`)
 - Zero external npm dependencies
 
 ---
@@ -52,19 +51,18 @@ Follow these steps:
 
 1. **Close OpenCode**: Exit the desktop app, TUI, and `opencode serve` if active.
 2. **Change your IP**:
-   - Use built-in Tor onion routing (no VPN or hotspot needed): `opencode-unlimited tor on` (and `opencode-unlimited tor rotate` or `reset`).
+   - Run `opencode-unlimited usage` to record your current IP, then restart your router to request a new IP from your ISP.
    - Reconnect your VPN to a different server location.
    - Toggle phone hotspot.
-   - Power-cycle your router for a new ISP lease.
    - Or configure proxy rotation: `opencode-unlimited proxy pool add socks5://...`
    
-   Check your current egress IP with `opencode-unlimited block`.
+   For a direct connection, run `opencode-unlimited proxy pool clear` and `opencode-unlimited proxy off` once. Check your current egress IP with `opencode-unlimited block check` after reconnecting.
 3. **Run the reset**:
    ```bash
    opencode-unlimited reset ./my-project
    ```
    This rotates the local device identity, clears stored limit errors from the SQLite database, re-ids sessions in that folder without losing message history, and switches to the next proxy in your pool if configured.
-4. **Re-open OpenCode**: The limit banner is cleared and you are on a fresh allocation.
+4. **Check the provider response**: Run `opencode-unlimited audit` to inspect any stored server refusal and its suggested retry time. Use `opencode-unlimited usage --check` when you need one live test request.
 
 ---
 
@@ -72,10 +70,11 @@ Follow these steps:
 
 | Command | Description |
 |---|---|
-| `opencode-unlimited usage` | Current meter state and time until 00:00 UTC reset |
+| `opencode-unlimited usage` | Current network, local ledger and stored provider refusal history |
+| `opencode-unlimited audit` | Inspect the current IP and server refusal history without changing session data |
 | `opencode-unlimited usage -check` | Meter check with a live probe message |
 | `opencode-unlimited block` | Egress IP blocks seen today and refusal status |
-| `opencode-unlimited block check` | Check if current egress IP block is usable |
+| `opencode-unlimited block check` | Check the current IP block and locally recorded refusals |
 | `opencode-unlimited reset` | Rotate device ID, clear stored errors, and verify DB |
 | `opencode-unlimited reset <path>` | Full reset including session re-ID for specified folder |
 | `opencode-unlimited reset <path> --dry` | Preview reset actions without writing changes |
@@ -101,7 +100,6 @@ Follow these steps:
 | `opencode-unlimited proxy off` | Restore direct connection |
 | `opencode-unlimited proxy pool add <url>` | Add a proxy to the auto-rotation pool |
 | `opencode-unlimited proxy next` | Rotate to next pooled proxy immediately |
-| `opencode-unlimited tor on\|off\|rotate\|status` | Route OpenCode through Tor onion routing and rotate exit circuits |
 | `opencode-unlimited warp on\|off\|rotate` | Manage Cloudflare WARP proxy routing |
 | `opencode-unlimited run <args...>` | Run OpenCode CLI with automatic rotation on limit hit |
 | `opencode-unlimited uninstall` | Cleanly remove slash commands, plugin, and state |
@@ -123,16 +121,13 @@ All core commands can also be run directly from the OpenCode chat prompt:
 
 ---
 
-## How the Rate Limit Works
+## What the Rate Limit Tools Can Verify
 
-OpenCode's free-tier rate limits are tracked by **egress IP address block** per UTC calendar day:
-- **IPv4**: Evaluated per `/32` (single address)
-- **IPv6**: Evaluated per `/64` prefix
-- **Reset time**: Strictly **00:00 UTC** daily
+The public IP is measured using the `opencode.ai` network trace. Restarting a router may change that address, depending on the ISP. An IP change alone does not establish that a model will accept requests.
 
-The limit is not bound to a user account, project, or machine hardware:
-- Changing accounts or project names does not reset the quota.
-- Changing egress network or rotating to an alternative model provider (via `opencode-unlimited model`) avoids the bottleneck.
+OpenCode records provider refusals in its local message database. `audit` reports the latest stored HTTP 429 response, model, and server-provided retry time when available. The local egress ledger contains observations made by this tool. The server decides when to accept another request.
+
+`reset` performs local maintenance. A live check uses a real message and reports whether the selected free model answered or was refused.
 
 ---
 
@@ -156,49 +151,22 @@ SOCKS5 proxies automatically connect through a lightweight local proxy bridge. P
 
 ---
 
-## Tor Mode (Onion Routing)
-
-Route OpenCode through Tor without a VPN or mobile hotspot:
-
-```bash
-# Start Tor routing (uses running Tor on 9050/9150, or launches a user-space tor daemon)
-opencode-unlimited tor on
-
-# Rotate to a fresh Tor exit IP (also runs automatically during `reset` and `run`)
-opencode-unlimited tor rotate
-
-# Check Tor status and current exit IP
-opencode-unlimited tor status
-
-# Stop Tor routing and restore direct egress
-opencode-unlimited tor off
-```
-
-When Tor mode is active:
-- **No root required**: If no system Tor daemon is running, `opencode-unlimited` launches a user-space `tor` process with an isolated `torrc` and data directory under `~/.config/opencode/tor-data`.
-- **Stream isolation + `NEWNYM`**: Each rotation sends `SIGNAL NEWNYM` (when `ControlPort` is available) and assigns fresh `IsolateSOCKSAuth` credentials so Tor builds a new exit circuit, skipping exit IPs already marked spent today.
-- **Automatic rotation**: `opencode-unlimited reset` and `opencode-unlimited run` automatically rotate Tor circuits when Tor mode is enabled.
-
-> Note: Tor exit nodes are public and shared—if an exit IP is already spent or rate-limited, run `opencode-unlimited tor rotate` to pick a fresh exit, or switch providers with `opencode-unlimited model`.
-
----
-
 ## What `reset` Modifies
 
 1. **Virtual Device Identity**: Generates a local virtual device ID stored in `~/.config/opencode/unlimited-identity.json`. It never touches `/etc/machine-id` or system registries.
 2. **Stored Limit Errors**: Removes leftover `provider.free-limit` error records in OpenCode's SQLite database and restores session completion status.
 3. **Session IDs**: Re-indexes session IDs in the specified folder with full database transactional integrity. All chat histories and messages are preserved.
-4. **Egress Route**: Rotates your Tor exit circuit (if Tor mode is active) or cycles to the next proxy in your pool if configured.
+4. **Egress Route**: Uses your direct connection in manual mode or cycles to the next proxy in your pool if configured.
 5. **Egress Ledger**: Queries and caches the active egress IP to verify network transition.
-6. **Database Integrity**: Verifies database constraints and fixes dangling references or duplicate project records.
+6. **Database Integrity**: Reports database integrity problems. Run `verify --fix` separately to repair them.
 
 ---
 
 ## Troubleshooting
 
-- **Usage says block is spent but prompts work**: Longer sessions replay prior context, using more token calls per prompt. A spent notification on heavy chats may still allow shorter prompts to pass.
+- **The ledger and the app disagree**: Run `opencode-unlimited audit` to inspect recent provider refusals. The address ledger is historical and may differ from a fresh provider response.
 - **Limit banner persists after running `clear`**: Restart the OpenCode client to reload session state from disk.
-- **`reset` reports `ip unchanged`**: The VPN, proxy, or hotspot assigned the same IP. Change server location or network and rerun `reset`.
+- **`reset` reports `ip unchanged`**: Check your public IP after restarting the router or reconnecting to your VPN, proxy, or hotspot.
 - **Sessions command displays nothing for a directory**: Run `opencode-unlimited doctor` to check detected database paths. Directory matching is case-insensitive.
 
 ---

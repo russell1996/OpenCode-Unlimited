@@ -25,7 +25,7 @@ $script:BridgeUpstreamFile = Join-Path $script:ConfigDir "unlimited-bridge.upstr
 $script:LogFile = Join-Path $script:ConfigDir "unlimited-bridge.log"
 $script:IpCacheFile = Join-Path $script:ConfigDir "unlimited-ip.json"
 $script:Gateway = "https://opencode.ai/inference/openai/v1/chat/completions"
-$script:TraceUrl = "https://cloudflare.com/cdn-cgi/trace"
+$script:TraceUrl = "https://opencode.ai/cdn-cgi/trace"
 $script:DefaultModel = "deepseek-v4.1-flash-free"
 $script:DefaultBridgePort = 8899
 $script:ToolVersion = "1.0.2"
@@ -68,7 +68,7 @@ function Get-Json([string]$Path) {
     try { return ($raw -replace "^\uFEFF", "" | ConvertFrom-Json) } catch { return $null }
 }
 
-function Get-Config {
+function Get-Config([switch]$Dry) {
     $cfg = [ordered]@{
         pluginPath   = $script:PluginFile
         model        = $script:DefaultModel
@@ -88,6 +88,18 @@ function Get-Config {
         foreach ($name in @($cfg.Keys)) {
             $prop = $saved.PSObject.Properties[$name]
             if ($null -ne $prop -and $null -ne $prop.Value) { $cfg[$name] = $prop.Value }
+        }
+    }
+    # Upgrade configurations from the removed routing mode.
+    if ($cfg.ipMode -eq "tor") {
+        $cfg.proxy = ""
+        $cfg.ipMode = "manual"
+        $cfg.lastIp = ""
+        if (-not $Dry) {
+            Stop-Bridge
+            Apply-Proxy $cfg | Out-Null
+            Restart-Service
+            Save-Config $cfg
         }
     }
     return $cfg
@@ -397,7 +409,7 @@ function Install-SlashCommand {
     $tail = "`n`nAnswer with one short line about what the output above reported. No more."
     $defs = [ordered]@{
         "opencode-unlimited"          = @{ Args = "status"; Desc = "OpenCode free-tier helper - identity, egress block, reset clock" }
-        "opencode-unlimited:reset"    = @{ Args = "reset"; Desc = "new device identity, new session ids, clear stuck errors; pass a folder" }
+        "opencode-unlimited:reset"    = @{ Args = "reset"; Desc = "new device identity, new session ids, clear stuck errors and the egress ledger; pass a folder" }
         "opencode-unlimited:identity" = @{ Args = "identity"; Desc = "show, rotate or restore the virtual device identity" }
         "opencode-unlimited:block"    = @{ Args = "block"; Desc = "egress blocks seen today and which are spent" }
         "opencode-unlimited:usage"    = @{ Args = "usage"; Desc = "daily free bucket state and the reset clock" }
@@ -545,11 +557,6 @@ function Get-ProxyPool($cfg) {
 }
 
 function Invoke-EgressRotation($cfg, [string]$AvoidIp, [switch]$Dry) {
-    if ($cfg.ipMode -eq "tor") {
-        if ($Dry) { Write-Info "would rotate tor exit circuit"; return }
-        Rotate-TorRoute $cfg $AvoidIp | Out-Null
-        return
-    }
     $pool = @(Get-ProxyPool $cfg)
     if (-not $pool.Count) {
         if ($cfg.proxy) {
@@ -558,7 +565,7 @@ function Invoke-EgressRotation($cfg, [string]$AvoidIp, [switch]$Dry) {
             return
         }
         Write-Info "manual mode, no proxy configured"
-        Write-Info "change the network yourself, or load a pool: opencode-unlimited proxy pool add socks5://host:port"
+        Write-Info "restart your router or change your network manually"
         return
     }
     if ($Dry) {
@@ -742,18 +749,21 @@ function Cmd-Clear {
         Write-Info "scope: every session"
         Remove-StuckErrors
     }
-    Write-Info "the banner comes from stored error rows, not from the server"
-    Write-Info "if a new prompt still fails, your egress ip is still on the spent bucket"
+    Write-Info "clearing stored error rows only updates local history"
+    Write-Info "new HTTP 429 responses come from the provider; run opencode-unlimited audit"
 }
 
 function Cmd-Reset {
     $dry = $Rest -contains "-Dry" -or $Rest -contains "--dry"
     $keepIds = $Rest -contains "-KeepIds" -or $Rest -contains "--keep-ids"
-    Write-Step $(if ($dry) { "==> reset (dry run, nothing is written)" } else { "==> reset" })
-    $cfg = Get-Config
+    Write-Step $(if ($dry) { "==> reset (dry run, no session changes)" } else { "==> reset" })
+    $cfg = Get-Config -Dry:$dry
     $target = Get-PathArg
     $ipBefore = Get-EgressIp $cfg.proxy -Force
     Write-Info ("egress ip before: " + $(if ($ipBefore) { $ipBefore } else { "unknown" }))
+    $manual = -not $cfg.proxy -and @(Get-ProxyPool $cfg).Count -eq 0
+    $previousIp = if ($manual) { $cfg.lastIp } else { $ipBefore }
+    $previousRefusal = Get-FreeLimitReport
 
     Write-Step ""
     Write-Step "[1/6] device identity"
@@ -802,12 +812,17 @@ function Cmd-Reset {
     Start-Sleep -Seconds 1
     $ipAfter = Get-EgressIp $cfg.proxy -Force
     if ($dry) {
+        Write-Info "ledger would be cleared for today"
         Write-Info ("ip now: " + $(if ($ipAfter) { $ipAfter } else { "unknown" }) + ", nothing recorded")
     } else {
+        $egressHelper = Join-Path $script:Root "lib\egress.js"
+        if (Test-Path $egressHelper) {
+            Invoke-NodeHelper $egressHelper @("clear") | Out-Null
+            Write-Ok "egress ledger cleared for today"
+        }
         if ($ipAfter -and $ipAfter -ne "unavailable") {
             $cfg.lastIp = $ipAfter
             Save-Config $cfg
-            $egressHelper = Join-Path $script:Root "lib\egress.js"
             if (Test-Path $egressHelper) {
                 $env:UNLIMITED_EGRESS_IP = $ipAfter
                 Invoke-NodeHelper $egressHelper @("record", "0", "0") | Out-Null
@@ -816,11 +831,11 @@ function Cmd-Reset {
         }
         if (-not $ipAfter -or $ipAfter -eq "unavailable") {
             Write-Warn2 "egress ip unknown"
-        } elseif ($ipAfter -eq $ipBefore) {
+        } elseif (-not $previousIp -or $previousIp -eq "unavailable") {
+            Write-Ok ("current egress ip: " + $ipAfter)
+        } elseif ($ipAfter -eq $previousIp) {
             Write-Warn2 ("ip unchanged: " + $ipAfter)
-            Write-Info "the meter follows the egress block, not the project, the session or the device"
-            Write-Info "if a refusal was logged today, this block stays spent until 00:00 UTC"
-            Write-Info "change the connection, or switch model to leave the meter behind"
+            Write-Info "the router may have retained the same public IP"
         } else {
             Write-Ok ("new egress ip: " + $ipAfter)
         }
@@ -831,16 +846,28 @@ function Cmd-Reset {
     if ($dry) {
         Write-Info "skipped in a dry run"
     } else {
-        Cmd-Verify -Fix | Out-Null
-        Write-Info "sessions and messages untouched"
+        Cmd-Verify | Out-Null
+        Write-Info "database check complete"
     }
 
     Write-Step ""
-    $midnight = [DateTime]::UtcNow.Date.AddDays(1)
-    if ($dry) { Write-Ok "dry run complete, nothing was written" }
-    else { Write-Ok "reset complete" }
-    Write-Info ("quota resets at " + $midnight.ToLocalTime().ToString("h:mm tt") + " local, " + $midnight.ToString("HH:mm") + " UTC")
-    Write-Info "switch model to skip the meter: opencode-unlimited model provider/model"
+    if ($dry) { Write-Ok "dry run complete, no session changes were applied" }
+    else { Write-Ok "local reset complete; server quota is unverified" }
+    if (-not $dry -and $previousRefusal -and $previousRefusal.latest) {
+        $latest = $previousRefusal.latest
+        $stamp = if ($latest.at) { " at " + [DateTimeOffset]::FromUnixTimeMilliseconds([long]$latest.at).ToLocalTime().ToString() } else { "" }
+        Write-Info ("last server refusal before this reset: HTTP " + $latest.status + $stamp)
+        if ($latest.retryAt) {
+            Write-Info ("server suggested retry: " + [DateTimeOffset]::FromUnixTimeMilliseconds([long]$latest.retryAt).ToLocalTime().ToString())
+        }
+    }
+    $after = Get-FreeLimitReport
+    if (-not $dry -and $target -and $after -and $after.count -gt 0) {
+        $plural = if ($after.count -eq 1) { "" } else { "s" }
+        Write-Info ($after.count.ToString() + " stored response" + $plural + " remain outside this scope; opencode-unlimited clear wipes all of them")
+    }
+    Show-FreeLimitReport $after
+    Write-Info "use usage --check to test a real request or model to select an available provider"
 }
 
 function Get-OpenCodeExe {
@@ -868,10 +895,10 @@ function Get-UserAgent {
 
 function Test-LimitOutput([string]$Text) {
     if (-not $Text) { return $false }
-    return ($Text -match "FreeUsageLimit|Free usage limit|free messages|free tier")
+    return ($Text -match "FreeUsageLimit|provider\.free-limit|Free usage limit (reached|exceeded)|you.ve used today.s free messages")
 }
 
-function Invoke-AppProbe([string]$Directory) {
+function Invoke-AppProbe([string]$Directory, [string]$PreferredModel) {
     $oc = Get-OpenCodeExe
     if (-not $oc -or -not (Test-Path $oc)) {
         return [pscustomobject]@{ Ok = $false; Blocked = $false; Reason = "opencode binary not found"; Raw = ""; Model = "" }
@@ -879,6 +906,7 @@ function Invoke-AppProbe([string]$Directory) {
     $cfg = Get-Config
     $info = Get-OpenCodeInfo
     $model = "opencode/" + (Resolve-ProbeModel $cfg $info)
+    if ($PreferredModel -like "opencode/*" -and @($info.freeModels) -contains ($PreferredModel -replace "^opencode/", "")) { $model = $PreferredModel }
     $work = $Directory
     $throwaway = $false
     if (-not $work) {
@@ -890,20 +918,23 @@ function Invoke-AppProbe([string]$Directory) {
     $ErrorActionPreference = "Continue"
     Push-Location $work
     try {
-        $out = (& $oc run -m $model "reply with exactly: ok" 2>&1 | Out-String)
+        $out = (& $oc run --archived --format json -m $model "Reply with exactly OK." 2>&1 | Out-String)
         $code = $LASTEXITCODE
     } finally {
         Pop-Location
         $ErrorActionPreference = $previous
         if ($throwaway) { Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue }
     }
-    if (Test-LimitOutput $out) {
-        return [pscustomobject]@{ Ok = $false; Blocked = $true; Reason = "app refused on free limit"; Raw = $out; Model = $model }
+    $events = @($out -split "`n" | ForEach-Object { try { $_ | ConvertFrom-Json } catch {} })
+    $failure = $events | Where-Object { $_.type -eq "error" } | Select-Object -First 1
+    if ($failure.error.type -eq "provider.free-limit" -or (Test-LimitOutput $out)) {
+        return [pscustomobject]@{ Ok = $false; Blocked = $true; Reason = "server refused the message"; Model = $model; RetryAfter = [Math]::Ceiling([double]$failure.error.retryAfterMs / 1000) }
     }
-    if ($code -eq 0 -and $out -match "\bok\b") {
-        return [pscustomobject]@{ Ok = $true; Blocked = $false; Reason = "app answered"; Raw = $out; Model = $model }
+    $reply = ($events | Where-Object { $_.type -eq "text" } | ForEach-Object { $_.part.text }) -join ""
+    if ($code -eq 0 -and -not $failure -and $reply.Trim() -match "^ok[.!]?$" ) {
+        return [pscustomobject]@{ Ok = $true; Blocked = $false; Reason = "app answered"; Model = $model }
     }
-    return [pscustomobject]@{ Ok = $false; Blocked = $false; Reason = "app did not answer"; Raw = $out; Model = $model }
+    return [pscustomobject]@{ Ok = $false; Blocked = $false; Reason = "no confirmed answer"; Model = $model }
 }
 
 function Get-VirtualIdentity {
@@ -959,6 +990,39 @@ function Add-EgressRecord([int]$Status, [int]$RetryAfter) {
     return $ip
 }
 
+function Get-FreeLimitReport {
+    $db = Get-DatabasePath
+    if (-not $db) { return $null }
+    $helper = Join-Path $script:Root "lib\db-tools.js"
+    $raw = Invoke-NodeHelper $helper @("free-limit", $db)
+    try { return ($raw | ConvertFrom-Json) } catch { return $null }
+}
+
+function Show-FreeLimitReport($report, $AnsweredAt) {
+    Write-Step ""
+    Write-Step "server refusal history"
+    if (-not $report) { Write-Warn2 "OpenCode message database could not be inspected"; return }
+    if (-not $report.latest) { Write-Info "no stored free-limit responses found; current quota is unverified"; return }
+    $latest = $report.latest
+    Write-Warn2 ("stored free-limit error rows: " + $report.count)
+    $stamp = if ($latest.at) { " at " + [DateTimeOffset]::FromUnixTimeMilliseconds([long]$latest.at).ToLocalTime().ToString() } else { "" }
+    Write-Info ("last refusal: HTTP " + $latest.status + $stamp)
+    if ($latest.model) { Write-Info ("model: " + $latest.model) }
+    if ($latest.retryAt) {
+        $retry = [DateTimeOffset]::FromUnixTimeMilliseconds([long]$latest.retryAt).ToLocalTime()
+        $minutes = [Math]::Max(0, [Math]::Ceiling(($retry - [DateTimeOffset]::Now).TotalMinutes))
+        Write-Info ("server suggested retry: " + $retry.ToString() + " (" + $minutes + " min remaining)")
+    }
+    Write-Info "this is a stored server response; the request's egress IP is not recorded by OpenCode"
+    if ($AnsweredAt -and $latest.at) {
+        try {
+            if ([DateTimeOffset]::Parse($AnsweredAt).ToUnixTimeMilliseconds() -gt [long]$latest.at) {
+                Write-Ok "a later request on the current address answered successfully"
+            }
+        } catch {}
+    }
+}
+
 function Cmd-Block {
     $helper = Join-Path $script:Root "lib\egress.js"
     if (-not (Test-Path $helper)) { Write-Bad ("missing helper: " + $helper); return }
@@ -976,11 +1040,14 @@ function Cmd-Block {
         try { $data = $raw | ConvertFrom-Json } catch { $data = $null }
         Write-Step ("==> " + $ip + "  block " + $(if ($data) { $data.block } else { "?" }))
         if ($data -and $data.spent) {
-            Write-Warn2 "SPENT - refused today, dead until 00:00 UTC"
-            Write-Info "change the address, or switch model"
+            Write-Warn2 "a refusal was previously recorded for this address block"
+            if ($data.resetAt) { Write-Info ("recorded retry time: " + $data.resetAt) }
+        } elseif ($data.lastStatus -eq 200) {
+            Write-Ok "last recorded request on this address answered (HTTP 200)"
         } else {
-            Write-Ok "no refusal recorded today on this block"
+            Write-Info "no refusal in the local address ledger; current quota is unverified"
         }
+        Show-FreeLimitReport (Get-FreeLimitReport) $(if ($data.lastStatus -eq 200) { $data.lastResponseAt })
         return
     }
     $raw = Invoke-NodeHelper $helper @("show")
@@ -991,23 +1058,25 @@ function Cmd-Block {
         return
     }
     Write-Step ("==> egress blocks seen today (" + $data.total + ", spent " + $data.spent + ")")
-    Write-Info "the meter keys on the block, an ipv4 address or an ipv6 /64"
+    Write-Info "local observations grouped by IPv4 address or IPv6 /64"
     foreach ($row in @($data.blocks)) {
-        $state = if ($row.spent) { "SPENT" } else { "open " }
+        $state = if ($row.spent) { "REFUSED" } elseif ($row.open) { "ANSWERED" } else { "UNKNOWN" }
         Write-Info ($row.block.PadRight(24) + " " + $state + "  open=" + $row.open + " refused=" + $row.refused + "  last=" + $row.lastStatus)
     }
-    $minutes = [math]::Floor($data.secondsToReset / 60)
-    Write-Step ""
-    Write-Info ("reset at 00:00 UTC, in " + $minutes + " minutes")
+    Show-FreeLimitReport (Get-FreeLimitReport)
 }
 
-function Cmd-Usage {
+function Cmd-Usage([switch]$Audit) {
     $cfg = Get-Config
     $deep = $Rest -contains "-check" -or $Rest -contains "--check" -or $Rest -contains "-live" -or $Rest -contains "--live"
     Write-Step "==> free tier check"
     $ip = Get-EgressIp $cfg.proxy -Force
     Write-Info ("egress ip : " + $(if ($ip) { $ip } else { "unknown" }))
-    if ($ip -and $ip -ne "unavailable") {
+    Write-Info ("route     : " + $(if ($cfg.proxy) { $cfg.ipMode } else { "manual / direct" }))
+    if ($cfg.lastIp -and $cfg.lastIp -ne "unavailable" -and $ip -ne "unavailable") {
+        Write-Info ("last saved IP: " + $cfg.lastIp + " (" + $(if ($cfg.lastIp -eq $ip) { "unchanged" } else { "changed" }) + ")")
+    }
+    if (-not $Audit -and $ip -and $ip -ne "unavailable") {
         $cfg.lastIp = $ip
         Save-Config $cfg
     }
@@ -1034,40 +1103,44 @@ function Cmd-Usage {
     if ($row) {
         Write-Info ("block     : " + $row.block)
         if ($row.spent) {
-            Write-Warn2 ("SPENT - a refusal was recorded today (HTTP " + $row.lastStatus + ")")
-            Write-Info "the meter is per egress block, every session on this address shares it"
-            Write-Info "change the address, or switch model, or wait for the reset"
+            Write-Warn2 ("local ledger recorded a refusal (HTTP " + $row.lastStatus + ")")
+            if ($row.resetAt) { Write-Info ("recorded retry time: " + $row.resetAt) }
+        } elseif ($row.lastStatus -eq 200) {
+            Write-Ok "last recorded request on this address answered (HTTP 200)"
+            if ($row.lastResponseAt) { Write-Info ("last response: " + $row.lastResponseAt) }
         } else {
-            Write-Ok "no refusal recorded today on this block"
+            Write-Info "no active refusal in the local address ledger"
             if ($row.open -gt 0) { Write-Info ($row.open + " answered requests seen today") }
+            Write-Info "current quota is unverified"
         }
     } else {
         Write-Info ("block     : " + $(if ($ip) { $ip } else { "unknown" }))
-        Write-Warn2 "nothing recorded today on this block"
-        Write-Info "a refusal gets logged here the next time the app reports one"
+        Write-Info "no local address observation; current quota is unverified"
     }
+
+    $report = Get-FreeLimitReport
+    Show-FreeLimitReport $report $(if ($row.lastStatus -eq 200) { $row.lastResponseAt })
 
     if ($deep) {
         Write-Step ""
         Write-Step "app check"
         Write-Info "this opens a throwaway session and spends one real message"
-        $app = Invoke-AppProbe ""
+        $app = Invoke-AppProbe "" $report.latest.model
+        if ($app.Model) { Write-Info ("probe model: " + $app.Model) }
         if ($app.Ok) {
             Add-EgressRecord 200 0 | Out-Null
             Write-Ok "OPEN - the app answered on this connection"
         } elseif ($app.Blocked) {
-            Add-EgressRecord 429 0 | Out-Null
-            Write-Bad "BLOCKED - the app itself was refused on this connection"
+            Add-EgressRecord 429 $app.RetryAfter | Out-Null
+            Write-Bad "HTTP 429 - the server refused the probe"
+            Show-FreeLimitReport (Get-FreeLimitReport)
         } else {
             Write-Warn2 ("unconfirmed - " + $app.Reason)
         }
     }
 
-    $midnight = [DateTime]::UtcNow.Date.AddDays(1)
-    $wait = [math]::Floor(($midnight - [DateTime]::UtcNow).TotalMinutes)
     Write-Step ""
-    Write-Info ("reset : " + $midnight.ToLocalTime().ToString("h:mm tt") + " local   in " + $wait + " minutes")
-    Write-Info "skip the meter entirely: opencode-unlimited model"
+    Write-Info "use usage --check to test a real request or model to select an available provider"
 }
 
 function Invoke-ReidPath([string]$Target, [switch]$Dry) {
@@ -1271,7 +1344,7 @@ function Cmd-Model {
     Write-Info ("sessions changed: " + @($result.changed).Count)
     Write-Step ""
     if ($result.applied.providerID -eq "opencode") {
-        Write-Warn2 "opencode models are metered per egress address, this keeps the daily wall"
+        Write-Warn2 "this model is subject to OpenCode provider limits"
     } else {
         Write-Ok "this pipe is not metered by the opencode free wall"
     }
@@ -1366,15 +1439,15 @@ function Cmd-Status {
         try { $ledger = $raw | ConvertFrom-Json } catch { $ledger = $null }
         if ($ledger) {
             Write-Info ("today       : " + $ledger.day + "   blocks seen " + $ledger.total + "   spent " + $ledger.spent)
-            $minutes = [math]::Floor($ledger.secondsToReset / 60)
-            Write-Info ("next reset  : 00:00 UTC, in " + $minutes + " minutes")
+            Write-Info "this ledger contains local observations only"
         } else {
             Write-Warn2 "ledger unreadable"
         }
     } else {
         Write-Warn2 "egress helper missing"
     }
-    Write-Info "details     : opencode-unlimited usage"
+    Write-Info "details     : opencode-unlimited audit"
+    Show-FreeLimitReport (Get-FreeLimitReport)
 }
 
 function Cmd-On {
@@ -1539,103 +1612,9 @@ function Cmd-Warp {
     }
 }
 
-function Invoke-TorHelper([string]$Action) {
-    $helper = Join-Path $script:Root "lib\tor.js"
-    if (-not (Test-Path $helper)) { return $null }
-    $raw = Invoke-NodeHelper $helper @($Action)
-    if (-not $raw) { return $null }
-    try { return ($raw | ConvertFrom-Json) } catch { return $null }
-}
-
-function Rotate-TorRoute($cfg, [string]$AvoidIp) {
-    $egressHelper = Join-Path $script:Root "lib\egress.js"
-    for ($attempt = 1; $attempt -le 5; $attempt++) {
-        $data = Invoke-TorHelper $(if ($attempt -eq 1) { "newnym" } else { "ensure" })
-        if (-not $data -or -not $data.running) { $data = Invoke-TorHelper "ensure" }
-        if (-not $data -or -not $data.url) {
-            Write-Bad $(if ($data -and $data.error) { [string]$data.error } else { "tor failed to start" })
-            return $false
-        }
-        $cfg.proxy = [string]$data.url
-        $cfg.ipMode = "tor"
-        Save-Config $cfg
-        if (-not (Apply-Proxy $cfg)) { Start-Sleep -Seconds 1; continue }
-        Restart-Service
-        Start-Sleep -Milliseconds 800
-        $ip = Get-EgressIp $cfg.proxy -Force
-        if (-not $ip -or $ip -eq "unavailable") { Write-Warn2 ("tor exit ip unavailable (attempt " + $attempt + "/5)"); continue }
-        if ($AvoidIp -and $ip -eq $AvoidIp) { Write-Warn2 ("same tor exit ip: " + $ip + ", rotating circuit"); continue }
-        if (Test-Path $egressHelper) {
-            $chkRaw = Invoke-NodeHelper $egressHelper @("check", $ip)
-            $chk = $null
-            try { $chk = $chkRaw | ConvertFrom-Json } catch {}
-            if ($chk -and $chk.spent) { Write-Warn2 ("tor exit ip " + $ip + " already spent today, rotating"); continue }
-        }
-        Write-Ok ("tor egress -> " + $ip)
-        return $true
-    }
-    Write-Warn2 "could not verify a fresh tor exit ip; try: opencode-unlimited tor rotate"
-    return $false
-}
-
-function Cmd-Tor {
-    $cfg = Get-Config
-    $sub = if ($Rest.Count -ge 1) { $Rest[0].ToLowerInvariant() } else { "status" }
-    switch ($sub) {
-        "on" {
-            Write-Info "starting tor (first bootstrap can take up to 45s)..."
-            $data = Invoke-TorHelper "ensure"
-            if (-not $data -or -not $data.url) {
-                Write-Bad $(if ($data -and $data.error) { [string]$data.error } else { "tor binary not found or failed to start" })
-                return
-            }
-            $cfg.proxy = [string]$data.url
-            $cfg.ipMode = "tor"
-            if (-not (Apply-Proxy $cfg)) {
-                $cfg.proxy = ""
-                $cfg.ipMode = "manual"
-                Save-Config $cfg
-                return
-            }
-            Save-Config $cfg
-            Restart-Service
-            Start-Sleep -Milliseconds 800
-            $ip = Get-EgressIp $cfg.proxy -Force
-            Write-Ok ("tor mode on (" + $data.mode + " 127.0.0.1:" + $data.socksPort + ") -> " + $ip)
-        }
-        "off" {
-            Stop-Bridge
-            $res = Invoke-TorHelper "stop"
-            if ($res -and $res.stopped) { Write-Ok "managed tor stopped" }
-            $cfg.proxy = ""
-            $cfg.ipMode = "manual"
-            Save-Config $cfg
-            Apply-Proxy $cfg | Out-Null
-            Restart-Service
-            Write-Ok "tor mode off, direct egress"
-        }
-        "rotate" {
-            $before = if ($cfg.ipMode -eq "tor") { Get-EgressIp $cfg.proxy -Force } else { "" }
-            if ($before -eq "unavailable") { $before = "" }
-            Rotate-TorRoute $cfg $before | Out-Null
-        }
-        default {
-            $st = Invoke-TorHelper "status"
-            Write-Step "==> tor status"
-            if ($st) {
-                Write-Info ("binary     : " + $(if ($st.binary) { $st.binary } else { "not found (" + $st.installHint + ")" }))
-                Write-Info ("daemon     : " + $(if ($st.running) { $st.mode + " (127.0.0.1:" + $st.socksPort + ")" } else { "stopped" }))
-            }
-            Write-Info ("ipMode     : " + $cfg.ipMode)
-            if ($cfg.ipMode -eq "tor" -and $cfg.proxy) {
-                Write-Info ("egress ip  : " + (Get-EgressIp $cfg.proxy))
-            }
-        }
-    }
-}
-
 function Cmd-Run {
     if ($Rest.Count -eq 0) { Write-Bad "usage: opencode-unlimited run <opencode args>"; return }
+    Get-Config | Out-Null
     $oc = Resolve-OpenCode
     $attempt = 1
     while ($attempt -le 3) {
@@ -1648,9 +1627,7 @@ function Cmd-Run {
             if (Test-Path $idHelper) { Invoke-NodeHelper $idHelper @("rotate") | Out-Null }
             $cfg = Get-Config
             $pool = @(Get-ProxyPool $cfg)
-            if ($cfg.ipMode -eq "tor") {
-                Rotate-TorRoute $cfg $hitIp | Out-Null
-            } elseif ($pool.Count -gt 0) {
+            if ($pool.Count -gt 0) {
                 Invoke-EgressRotation $cfg $hitIp
             } elseif ($cfg.proxy) {
                 Apply-Proxy $cfg
@@ -1664,7 +1641,7 @@ function Cmd-Run {
         return $code
     }
     Write-Bad "still limited after 3 attempts"
-    Write-Info "the meter follows the egress block, change the connection and run: opencode-unlimited usage"
+    Write-Info "the provider refused the requests; run: opencode-unlimited audit"
     return 1
 }
 
@@ -1723,7 +1700,6 @@ function Cmd-Doctor {
 function Cmd-Uninstall {
     Write-Step "==> uninstalling opencode-unlimited"
     Stop-Bridge
-    Invoke-TorHelper "cleanup" | Out-Null
     Set-PluginEnabled $false
     Remove-Item $script:PluginFile -Force -ErrorAction SilentlyContinue
     Remove-Item ($script:PluginFile + ".disabled") -Force -ErrorAction SilentlyContinue
@@ -1776,13 +1752,14 @@ function Cmd-Version {
 function Cmd-Help {
     Write-Step "opencode-unlimited <command>"
     Write-Step ""
-    Write-Info "reset [path]         new device id, new session ids, clear errors"
+    Write-Info "reset [path]         new device id, new session ids, clear errors and today's egress ledger"
     Write-Info "reset [path] -Dry    show what the session re-id would touch"
     Write-Info "identity [rotate]    show or rotate the virtual device identity"
     Write-Info "identity restore     drop the virtual identity, registry never touched"
     Write-Info "block                egress blocks seen today, and which are spent"
-    Write-Info "block check          is the address you are on now still usable"
-    Write-Info "usage                free check of the meter and the reset clock"
+    Write-Info "block check          show current address and stored refusals"
+    Write-Info "usage                read the network and stored server responses"
+    Write-Info "audit                diagnose IP and stored server refusals"
     Write-Info "sessions [path]      list sessions and their ids for a folder"
     Write-Info "model                list providers and free models you can switch to"
     Write-Info "model <spec>         switch this folder to provider/model[#variant]"
@@ -1802,7 +1779,6 @@ function Cmd-Help {
     Write-Info "proxy pool add <url> queue proxies for reset to cycle through"
     Write-Info "proxy pool clear     empty the pool, upstream left as is"
     Write-Info "proxy next           jump to the next pooled proxy now"
-    Write-Info "tor on|off|rotate    onion routing via local Tor (no VPN needed)"
     Write-Info "warp on|off|rotate   Cloudflare WARP path (optional)"
     Write-Info "run <args...>        run opencode, rotate on free-limit"
     Write-Info "uninstall            remove plugin, slash commands, state"
@@ -1816,6 +1792,7 @@ switch ($Command.ToLowerInvariant()) {
     "identity" { Cmd-Identity }
     "block" { Cmd-Block }
     "usage" { Cmd-Usage }
+    "audit" { Cmd-Usage -Audit }
     "status" { Cmd-Status }
     "sessions" { Cmd-Sessions }
     "model" { Cmd-Model }
@@ -1826,7 +1803,6 @@ switch ($Command.ToLowerInvariant()) {
     "on" { Cmd-On }
     "off" { Cmd-Off }
     "proxy" { Cmd-Proxy }
-    "tor" { Cmd-Tor }
     "warp" { Cmd-Warp }
     "run" { Cmd-Run }
     "doctor" { Cmd-Doctor }

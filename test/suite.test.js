@@ -450,66 +450,191 @@ test("proxy-bridge relays half-closed CONNECT tunnels and closes sockets on 400/
   }
 });
 
-test("tor helper builds isolated URLs, talks to ControlPort, and reset --dry reports tor rotation", async () => {
-  const torMod = require(path.join(REPO, "lib", "tor.js"));
-  const u1 = torMod.torUrl("127.0.0.1", 19050, "a");
-  const u2 = torMod.torUrl("127.0.0.1", 19050, "b");
-  assert.match(u1, /^socks5h:\/\/ocu_a_[0-9a-f]+:[0-9a-f]+@127\.0\.0\.1:19050$/);
-  assert.notEqual(u1, u2);
-
-  // Mock Tor ControlPort server with CookieAuthentication
+test("legacy Tor configuration migrates to direct manual mode", () => {
   const sb = makeSandbox();
-  const cookieFile = path.join(sb.root, "control_auth_cookie");
-  const cookieBytes = Buffer.from("0123456789abcdef0123456789abcdef", "hex");
-  fs.writeFileSync(cookieFile, cookieBytes);
-
-  const seenCommands = [];
-  const ctrl = net.createServer((sock) => {
-    let buf = "";
-    sock.on("data", (chunk) => {
-      buf += chunk.toString("utf8");
-      while (buf.includes("\n")) {
-        const idx = buf.indexOf("\n");
-        const line = buf.slice(0, idx).trim();
-        buf = buf.slice(idx + 1);
-        seenCommands.push(line);
-        if (line.startsWith("AUTHENTICATE ")) {
-          const sent = line.slice("AUTHENTICATE ".length);
-          sock.write(sent === cookieBytes.toString("hex") ? "250 OK\r\n" : "515 Bad auth\r\n");
-        } else if (line === "SIGNAL NEWNYM") {
-          sock.write("250 OK\r\n");
-        } else if (line === "GETINFO status/bootstrap-phase") {
-          sock.write('250-status/bootstrap-phase=NOTICE BOOTSTRAP PROGRESS=100 TAG=done SUMMARY="Done"\r\n250 OK\r\n');
-        } else if (line === "QUIT") {
-          sock.end("250 closing connection\r\n");
-        }
-      }
-    });
-  });
-  await new Promise((r) => ctrl.listen(0, "127.0.0.1", r));
-
   try {
-    const port = ctrl.address().port;
-    const boot = await torMod.getBootstrapProgress(port, cookieFile);
-    assert.equal(boot.progress, 100);
-    assert.equal(boot.summary, "Done");
-
-    const signaled = await torMod.sendNewnym(port, cookieFile);
-    assert.equal(signaled, true);
-    assert.ok(seenCommands.includes("SIGNAL NEWNYM"));
-
-    // reset --dry when ipMode === "tor"
-    fs.writeFileSync(path.join(sb.xdgCfg, "opencode", "unlimited.json"), JSON.stringify({
+    const stateFile = path.join(sb.xdgCfg, "opencode", "unlimited.json");
+    fs.writeFileSync(stateFile, JSON.stringify({
       ipMode: "tor",
       proxy: "socks5h://ocu_test:pass@127.0.0.1:19050",
+      lastIp: "203.0.113.1",
+      model: "example-model",
     }));
-    const res = child_process.spawnSync(process.execPath, [CLI, "reset", "--dry"], {
+    const mockCurl = path.join(sb.root, "mock-curl.cjs");
+    fs.writeFileSync(mockCurl, `
+      const child = require("node:child_process");
+      const exec = child.execFileSync;
+      child.execFileSync = (command, args, options) => {
+        if (command === "curl" || command === "curl.exe") {
+          if (args.includes("--proxy")) process.exit(42);
+          return "ip=203.0.113.2\\n";
+        }
+        return exec(command, args, options);
+      };
+    `);
+    const dry = child_process.spawnSync(process.execPath, ["--require", mockCurl, CLI, "reset", "--dry"], {
       env: sb.env, encoding: "utf8",
     });
-    assert.equal(res.status, 0);
-    assert.ok(res.stdout.includes("would rotate tor exit circuit"), res.stdout);
+    assert.equal(dry.status, 0, dry.stderr || dry.stdout);
+    assert.ok(dry.stdout.includes("manual mode, no proxy configured"), dry.stdout);
+    assert.equal(JSON.parse(fs.readFileSync(stateFile, "utf8")).ipMode, "tor");
+
+    const res = child_process.spawnSync(process.execPath, [CLI, "proxy", "pool", "show"], {
+      env: { ...sb.env, OPENCODE_BIN: process.execPath }, encoding: "utf8",
+    });
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+    assert.ok(res.stdout.includes("direct egress"), res.stdout);
+    const cfg = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+    assert.equal(cfg.ipMode, "manual");
+    assert.equal(cfg.proxy, "");
+    assert.equal(cfg.lastIp, "");
+    assert.equal(cfg.model, "example-model");
+
+    // An IP changed before reset must be compared to the last recorded IP.
+    cfg.lastIp = "203.0.113.1";
+    fs.writeFileSync(stateFile, JSON.stringify(cfg));
+    const reset = child_process.spawnSync(process.execPath, ["--require", mockCurl, CLI, "reset", "--keep-ids"], {
+      env: sb.env, encoding: "utf8",
+    });
+    assert.equal(reset.status, 0, reset.stderr || reset.stdout);
+    assert.ok(reset.stdout.includes("new egress ip: 203.0.113.2"), reset.stdout);
+    assert.equal(JSON.parse(fs.readFileSync(stateFile, "utf8")).lastIp, "203.0.113.2");
   } finally {
-    await new Promise((r) => ctrl.close(r));
+    fs.rmSync(sb.root, { recursive: true, force: true });
+  }
+});
+
+test("server refusal report uses real stored retry time and preserves unrelated failures", () => {
+  const sb = makeSandbox();
+  const dbTools = require(path.join(REPO, "lib", "db-tools.js"));
+  const db = new DatabaseSync(sb.dbPath);
+  try {
+    const now = Date.now();
+    db.prepare("UPDATE session_message SET time_updated = ?, data = ? WHERE id = 'msg_a1'").run(now, JSON.stringify({
+      error: { type: "provider.free-limit", status: 429, retryAfterMs: 3600000 },
+      model: { providerID: "opencode", id: "subq-savant-1.4-free" }, finish: "error",
+    }));
+    const report = dbTools.freeLimitReport(db);
+    assert.equal(report.count, 2);
+    assert.equal(report.latest.status, 429);
+    assert.equal(report.latest.model, "opencode/subq-savant-1.4-free");
+    assert.equal(report.latest.retryAt, now + 3600000);
+    db.prepare("INSERT INTO session_message VALUES (?, ?, 'assistant', 2, ?, ?, ?)").run(
+      "later_failure", "ses_a1", now + 1, now + 1, JSON.stringify({ error: { type: "provider.auth" }, finish: "error" })
+    );
+    dbTools.clear(db, sb.projA);
+    assert.equal(db.prepare("SELECT idle_outcome FROM session_v2 WHERE id = 'ses_a1'").get().idle_outcome, "failed");
+    assert.equal(dbTools.freeLimitReport(db).count, 1);
+  } finally {
+    db.close();
+    fs.rmSync(sb.root, { recursive: true, force: true });
+  }
+});
+
+test("address observations preserve the last response and its actual retry time", () => {
+  const sb = makeSandbox();
+  try {
+    const helper = path.join(REPO, "lib", "egress.js");
+    const ip = "203.0.113.2";
+    const record = (status, seconds) => {
+      const result = child_process.spawnSync(process.execPath, [helper, "record", String(status), String(seconds)], {
+        env: { ...sb.env, UNLIMITED_EGRESS_IP: ip }, encoding: "utf8",
+      });
+      assert.equal(result.status, 0, result.stderr || result.stdout);
+      return JSON.parse(result.stdout).entry;
+    };
+    const refusal = record(429, 3600);
+    const observation = record(0, 0);
+    assert.equal(observation.lastStatus, 429);
+    assert.equal(observation.resetAt, refusal.resetAt);
+    assert.ok(Date.parse(refusal.resetAt) > Date.now() + 3500000);
+    const answered = record(200, 0);
+    assert.equal(answered.lastStatus, 200);
+    assert.equal(answered.spent, false);
+    assert.equal(answered.resetAt, null);
+  } finally {
+    fs.rmSync(sb.root, { recursive: true, force: true });
+  }
+});
+
+function writeMockCurl(sb, ip) {
+  const mockCurl = path.join(sb.root, "mock-curl.cjs");
+  fs.writeFileSync(mockCurl, `
+    const child = require("node:child_process");
+    const exec = child.execFileSync;
+    child.execFileSync = (command, args, options) => {
+      if (command === "curl" || command === "curl.exe") {
+        if (args.includes("--proxy")) process.exit(42);
+        return "ip=${ip}\\n";
+      }
+      return exec(command, args, options);
+    };
+  `);
+  return mockCurl;
+}
+
+test("reset reports the post-clear refusal history, not a stale pre-clear snapshot", () => {
+  const sb = makeSandbox();
+  try {
+    const mockCurl = writeMockCurl(sb, "203.0.113.2");
+    const reset = child_process.spawnSync(process.execPath, ["--require", mockCurl, CLI, "reset", "--keep-ids"], {
+      env: sb.env, encoding: "utf8",
+    });
+    assert.equal(reset.status, 0, reset.stderr || reset.stdout);
+    const db = new DatabaseSync(sb.dbPath);
+    const report = require(path.join(REPO, "lib", "db-tools.js")).freeLimitReport(db);
+    db.close();
+    assert.equal(report.count, 0);
+    const tail = reset.stdout.slice(reset.stdout.lastIndexOf("server refusal history"));
+    assert.ok(!/stored free-limit error rows: 2/.test(reset.stdout), reset.stdout);
+    assert.ok(tail.includes("no stored free-limit responses found"), tail);
+  } finally {
+    fs.rmSync(sb.root, { recursive: true, force: true });
+  }
+});
+
+test("reset clears the egress ledger so only the post-reset address remains", () => {
+  const sb = makeSandbox();
+  try {
+    const helper = path.join(REPO, "lib", "egress.js");
+    const seed = child_process.spawnSync(process.execPath, [helper, "record", "429", "3600"], {
+      env: { ...sb.env, UNLIMITED_EGRESS_IP: "198.51.100.7" }, encoding: "utf8",
+    });
+    assert.equal(seed.status, 0, seed.stderr || seed.stdout);
+
+    const mockCurl = writeMockCurl(sb, "203.0.113.2");
+    const reset = child_process.spawnSync(process.execPath, ["--require", mockCurl, CLI, "reset", "--keep-ids"], {
+      env: sb.env, encoding: "utf8",
+    });
+    assert.equal(reset.status, 0, reset.stderr || reset.stdout);
+
+    const show = child_process.spawnSync(process.execPath, [helper, "show"], { env: sb.env, encoding: "utf8" });
+    assert.equal(show.status, 0, show.stderr || show.stdout);
+    const ledger = JSON.parse(show.stdout);
+    assert.equal(ledger.total, 1, show.stdout);
+    assert.equal(ledger.spent, 0, show.stdout);
+    assert.equal(ledger.blocks[0].ip, "203.0.113.2");
+  } finally {
+    fs.rmSync(sb.root, { recursive: true, force: true });
+  }
+});
+
+test("scoped reset reports stored responses left outside the scope", () => {
+  const sb = makeSandbox();
+  try {
+    const mockCurl = writeMockCurl(sb, "203.0.113.2");
+    const reset = child_process.spawnSync(process.execPath, ["--require", mockCurl, CLI, "reset", sb.projA, "--keep-ids"], {
+      env: sb.env, encoding: "utf8",
+    });
+    assert.equal(reset.status, 0, reset.stderr || reset.stdout);
+    const db = new DatabaseSync(sb.dbPath);
+    const report = require(path.join(REPO, "lib", "db-tools.js")).freeLimitReport(db);
+    db.close();
+    assert.equal(report.count, 1);
+    const tail = reset.stdout.slice(reset.stdout.lastIndexOf("server refusal history"));
+    assert.ok(tail.includes("stored free-limit error rows: 1"), tail);
+    assert.ok(/opencode-unlimited clear/.test(reset.stdout), reset.stdout);
+  } finally {
     fs.rmSync(sb.root, { recursive: true, force: true });
   }
 });
