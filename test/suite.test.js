@@ -307,6 +307,11 @@ test("install handles JSONC comments and trailing commas in opencode.jsonc", () 
     const parsed = JSON.parse(fs.readFileSync(jsoncPath, "utf8"));
     assert.equal(parsed.theme, "dark");
     assert.ok(parsed.commands["opencode-unlimited:reset"]);
+    const main = parsed.commands["opencode-unlimited"];
+    assert.ok(main, "main command must exist");
+    assert.ok(main.template.includes("unblock"), "main command must run the recovery flow");
+    assert.ok(main.template.includes("ACTION: RESTART_ROUTER"), "main command must explain the router-restart step");
+    assert.ok(parsed.commands["opencode-unlimited:status"], "status must stay available");
   } finally {
     fs.rmSync(sb.root, { recursive: true, force: true });
   }
@@ -634,6 +639,68 @@ test("scoped reset reports stored responses left outside the scope", () => {
     const tail = reset.stdout.slice(reset.stdout.lastIndexOf("server refusal history"));
     assert.ok(tail.includes("stored free-limit error rows: 1"), tail);
     assert.ok(/opencode-unlimited clear/.test(reset.stdout), reset.stdout);
+  } finally {
+    fs.rmSync(sb.root, { recursive: true, force: true });
+  }
+});
+
+function writeFakeOpencode(sb, marker) {
+  const exe = path.join(sb.root, "fake-opencode.sh");
+  fs.writeFileSync(exe, `#!/bin/sh\ntouch "${marker}"\necho "{\\"type\\":\\"text\\",\\"part\\":{\\"text\\":\\"ok\\"}}"\nexit 0\n`);
+  fs.chmodSync(exe, 0o755);
+  return exe;
+}
+
+test("unblock asks for a router restart while still on the spent address", () => {
+  const sb = makeSandbox();
+  const marker = path.join(sb.root, "probe-ran");
+  try {
+    const stateFile = path.join(sb.xdgCfg, "opencode", "unlimited.json");
+    fs.writeFileSync(stateFile, JSON.stringify({ lastIp: "203.0.113.2", proxy: "", proxyPool: [] }));
+    const mockCurl = writeMockCurl(sb, "203.0.113.2");
+    const fake = writeFakeOpencode(sb, marker);
+    const res = child_process.spawnSync(process.execPath, ["--require", mockCurl, CLI, "unblock"], {
+      env: { ...sb.env, OPENCODE_BIN: fake }, encoding: "utf8",
+    });
+    assert.equal(res.status, 2, res.stderr || res.stdout);
+    assert.ok(res.stdout.includes("still on the last recorded address"), res.stdout);
+    assert.ok(res.stdout.includes("ACTION: RESTART_ROUTER"), res.stdout);
+    assert.ok(res.stdout.includes("restart your router"), res.stdout);
+    assert.ok(!fs.existsSync(marker), "the probe must not run without a new address");
+    const db = new DatabaseSync(sb.dbPath);
+    const report = require(path.join(REPO, "lib", "db-tools.js")).freeLimitReport(db);
+    db.close();
+    assert.equal(report.count, 2, "stored limit errors must stay until the address changes");
+  } finally {
+    fs.rmSync(sb.root, { recursive: true, force: true });
+  }
+});
+
+test("unblock runs the recovery reset and a live probe on a new address", () => {
+  const sb = makeSandbox();
+  const marker = path.join(sb.root, "probe-ran");
+  try {
+    const stateFile = path.join(sb.xdgCfg, "opencode", "unlimited.json");
+    fs.writeFileSync(stateFile, JSON.stringify({ lastIp: "203.0.113.1", proxy: "", proxyPool: [] }));
+    const mockCurl = writeMockCurl(sb, "203.0.113.2");
+    const fake = writeFakeOpencode(sb, marker);
+    const res = child_process.spawnSync(process.execPath, ["--require", mockCurl, CLI, "unblock"], {
+      env: { ...sb.env, OPENCODE_BIN: fake }, encoding: "utf8",
+    });
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+    assert.ok(res.stdout.includes("RESULT: OPEN"), res.stdout);
+    assert.ok(fs.existsSync(marker), "the probe must run on a new address");
+    const db = new DatabaseSync(sb.dbPath);
+    const report = require(path.join(REPO, "lib", "db-tools.js")).freeLimitReport(db);
+    db.close();
+    assert.equal(report.count, 0, "the recovery reset must clear stored limit errors");
+    const helper = path.join(REPO, "lib", "egress.js");
+    const show = child_process.spawnSync(process.execPath, [helper, "show"], { env: sb.env, encoding: "utf8" });
+    const ledger = JSON.parse(show.stdout);
+    assert.equal(ledger.total, 1, show.stdout);
+    assert.equal(ledger.blocks[0].ip, "203.0.113.2");
+    assert.equal(ledger.blocks[0].lastStatus, 200);
+    assert.equal(JSON.parse(fs.readFileSync(stateFile, "utf8")).lastIp, "203.0.113.2");
   } finally {
     fs.rmSync(sb.root, { recursive: true, force: true });
   }

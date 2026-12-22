@@ -407,8 +407,13 @@ function Install-SlashCommand {
 
     $cli = Join-Path $script:ScriptDir "opencode-unlimited.ps1"
     $tail = "`n`nAnswer with one short line about what the output above reported. No more."
+    $invokeLater = "powershell -NoProfile -ExecutionPolicy Bypass -File """ + $cli + """ unblock"
+    $recoveryTail = "`n`nThe output above is from the free-limit recovery tool." +
+        "`n- If it contains ""ACTION: RESTART_ROUTER"": tell the user to restart their router now, one short line, and wait for their confirmation that the network is back. Then run the shell command: " + $invokeLater + " - and report its final RESULT line." +
+        "`n- Otherwise report the final RESULT line in one short line: the egress IP and OPEN, or STILL_BLOCKED with the retry time. No more."
     $defs = [ordered]@{
-        "opencode-unlimited"          = @{ Args = "status"; Desc = "OpenCode free-tier helper - identity, egress block, reset clock" }
+        "opencode-unlimited"          = @{ Args = "unblock"; Desc = "free-limit recovery: new router address, reset, live probe"; Tail = $recoveryTail }
+        "opencode-unlimited:status"   = @{ Args = "status"; Desc = "runtime, identity, network, bucket" }
         "opencode-unlimited:reset"    = @{ Args = "reset"; Desc = "new device identity, new session ids, clear stuck errors and the egress ledger; pass a folder" }
         "opencode-unlimited:identity" = @{ Args = "identity"; Desc = "show, rotate or restore the virtual device identity" }
         "opencode-unlimited:block"    = @{ Args = "block"; Desc = "egress blocks seen today and which are spent" }
@@ -441,7 +446,8 @@ function Install-SlashCommand {
         $def = $defs[$name]
         $argText = $def.Args
         if ($argNames -contains $name) { $argText = $argText + ' "$ARGUMENTS"' }
-        $template = '!`powershell -NoProfile -ExecutionPolicy Bypass -File "' + $cli + '" ' + $argText + '`' + $tail
+        $commandTail = if ($def.Tail) { $def.Tail } else { $tail }
+        $template = '!`powershell -NoProfile -ExecutionPolicy Bypass -File "' + $cli + '" ' + $argText + '`' + $commandTail
         $entry = [pscustomobject]@{ description = $def.Desc; template = $template }
         $cfg.commands | Add-Member -NotePropertyName $name -NotePropertyValue $entry -Force
     }
@@ -1122,25 +1128,67 @@ function Cmd-Usage([switch]$Audit) {
     Show-FreeLimitReport $report $(if ($row.lastStatus -eq 200) { $row.lastResponseAt })
 
     if ($deep) {
-        Write-Step ""
-        Write-Step "app check"
-        Write-Info "this opens a throwaway session and spends one real message"
-        $app = Invoke-AppProbe "" $report.latest.model
-        if ($app.Model) { Write-Info ("probe model: " + $app.Model) }
-        if ($app.Ok) {
-            Add-EgressRecord 200 0 | Out-Null
-            Write-Ok "OPEN - the app answered on this connection"
-        } elseif ($app.Blocked) {
-            Add-EgressRecord 429 $app.RetryAfter | Out-Null
-            Write-Bad "HTTP 429 - the server refused the probe"
-            Show-FreeLimitReport (Get-FreeLimitReport)
-        } else {
-            Write-Warn2 ("unconfirmed - " + $app.Reason)
-        }
+        $null = Invoke-ProbeBlock
     }
 
     Write-Step ""
     Write-Info "use usage --check to test a real request or model to select an available provider"
+}
+
+function Invoke-ProbeBlock {
+    $report = Get-FreeLimitReport
+    $model = ""
+    if ($report -and $report.latest) { $model = [string]$report.latest.model }
+    Write-Step ""
+    Write-Step "app check"
+    Write-Info "this opens a throwaway session and spends one real message"
+    $app = Invoke-AppProbe "" $model
+    if ($app.Model) { Write-Info ("probe model: " + $app.Model) }
+    if ($app.Ok) {
+        Add-EgressRecord 200 0 | Out-Null
+        Write-Ok "OPEN - the app answered on this connection"
+        Write-Host "RESULT: OPEN"
+        return "OPEN"
+    }
+    if ($app.Blocked) {
+        Add-EgressRecord 429 ([int]$app.RetryAfter) | Out-Null
+        Write-Bad "HTTP 429 - the server refused the probe"
+        if ($app.RetryAfter) { Write-Info ("server cooldown: ~" + $app.RetryAfter + " min from now") }
+        Show-FreeLimitReport (Get-FreeLimitReport)
+        Write-Host "RESULT: STILL_BLOCKED"
+        return "STILL_BLOCKED"
+    }
+    Write-Warn2 ("unconfirmed - " + $app.Reason)
+    Write-Host "RESULT: UNCONFIRMED"
+    return "UNCONFIRMED"
+}
+
+function Cmd-Unblock {
+    Write-Step "==> unblock (free-limit recovery)"
+    $cfg = Get-Config
+    $manual = -not $cfg.proxy -and @(Get-ProxyPool $cfg).Count -eq 0
+    $lastIp = [string]$cfg.lastIp
+    $ipNow = Get-EgressIp $cfg.proxy -Force
+    Write-Info ("egress ip now : " + $(if ($ipNow -and $ipNow -ne "unavailable") { $ipNow } else { "unknown" }))
+    Write-Info ("egress ip last: " + $(if ($lastIp -and $lastIp -ne "unavailable") { $lastIp } else { "unknown" }))
+
+    if ($lastIp -and $lastIp -ne "unavailable" -and (-not $ipNow -or $ipNow -eq "unavailable" -or $ipNow -eq $lastIp)) {
+        Write-Warn2 "still on the last recorded address"
+        if ($manual) {
+            Write-Warn2 "restart your router now, then run this command again"
+            Write-Info "the new address is checked automatically on the next run"
+        } else {
+            Write-Warn2 "rotate the route first: opencode-unlimited proxy next, then run this command again"
+        }
+        Write-Host "ACTION: RESTART_ROUTER"
+        exit 2
+    }
+
+    Write-Step ""
+    Cmd-Reset
+    $result = Invoke-ProbeBlock
+    if ($result -eq "STILL_BLOCKED") { exit 1 }
+    if ($result -eq "UNCONFIRMED") { exit 2 }
 }
 
 function Invoke-ReidPath([string]$Target, [switch]$Dry) {
@@ -1754,6 +1802,7 @@ function Cmd-Help {
     Write-Step ""
     Write-Info "reset [path]         new device id, new session ids, clear errors and today's egress ledger"
     Write-Info "reset [path] -Dry    show what the session re-id would touch"
+    Write-Info "unblock              recovery: new router address + reset + live probe"
     Write-Info "identity [rotate]    show or rotate the virtual device identity"
     Write-Info "identity restore     drop the virtual identity, registry never touched"
     Write-Info "block                egress blocks seen today, and which are spent"
@@ -1787,6 +1836,7 @@ function Cmd-Help {
 switch ($Command.ToLowerInvariant()) {
     "install" { Cmd-Install }
     "reset" { Cmd-Reset }
+    "unblock" { Cmd-Unblock }
     "clear" { Cmd-Clear }
     "verify" { Cmd-Verify }
     "identity" { Cmd-Identity }

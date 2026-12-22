@@ -475,8 +475,15 @@ async function invokeEgressRotation(cfg, avoidIp = "", dry = false) {
 function installSlashCommands() {
   const cli = path.join(scriptDir, "opencode-unlimited");
   const tail = "\n\nAnswer with one short line about what the output above reported. No more.";
+  const recoveryTail = [
+    "",
+    "The output above is from the free-limit recovery tool.",
+    `- If it contains "ACTION: RESTART_ROUTER": tell the user to restart their router now, one short line, and wait for their confirmation that the network is back. Then run the shell command: ${cli} unblock — and report its final RESULT line.`,
+    "- Otherwise report the final RESULT line in one short line: the egress IP and OPEN, or STILL_BLOCKED with the retry time. No more.",
+  ].join("\n");
   const defs = {
-    "opencode-unlimited": { args: "status", desc: "OpenCode free-tier helper - identity, egress block, reset clock" },
+    "opencode-unlimited": { args: "unblock", desc: "free-limit recovery: new router address, reset, live probe", tail: recoveryTail },
+    "opencode-unlimited:status": { args: "status", desc: "runtime, identity, network, bucket" },
     "opencode-unlimited:reset": { args: "reset", desc: "new device identity, new session ids, clear stuck errors and the egress ledger; pass a folder" },
     "opencode-unlimited:identity": { args: "identity", desc: "show, rotate or restore the virtual device identity" },
     "opencode-unlimited:block": { args: "block", desc: "egress blocks seen today and which are spent" },
@@ -508,7 +515,7 @@ function installSlashCommands() {
   for (const [name, def] of Object.entries(defs)) {
     let argText = def.args;
     if (argNames.includes(name)) argText += ' "$ARGUMENTS"';
-    const template = `!\`"${cli}"\` ${argText}${tail}`;
+    const template = `!\`"${cli}"\` ${argText}${def.tail || tail}`;
     cfg.commands[name] = { description: def.desc, template };
   }
 
@@ -677,6 +684,36 @@ function invokeAppProbe(directory = "", preferredModel = "") {
   }
 }
 
+async function runAppProbe(args = []) {
+  const cfg = getConfig();
+  step("");
+  step("app check");
+  info("this attempts one real message using the selected free model");
+  const report = readFreeLimitReport(args);
+  const app = invokeAppProbe("", report?.latest?.model || "");
+  if (app.model) info(`probe model: ${app.model}`);
+  const ip = await getEgressIp(cfg.proxy, true);
+  if (app.ok) {
+    if (ip && ip !== "unavailable") egress.record({ ip, status: 200, retryAfter: 0 });
+    ok("OPEN - the app answered on this connection");
+    console.log("RESULT: OPEN");
+    return { ok: true };
+  }
+  if (app.blocked) {
+    if (ip && ip !== "unavailable") egress.record({ ip, status: 429, retryAfter: app.retryAfter || 0 });
+    bad("HTTP 429 - the server refused the probe");
+    if (app.retryAfter) info(`server cooldown: ~${app.retryAfter} min from now`);
+    process.exitCode = 1;
+    showFreeLimitReport(readFreeLimitReport(args));
+    console.log("RESULT: STILL_BLOCKED");
+    return { ok: false, blocked: true };
+  }
+  warn(`unconfirmed - ${app.reason}`);
+  process.exitCode = 2;
+  console.log("RESULT: UNCONFIRMED");
+  return { ok: false, reason: app.reason };
+}
+
 // ----------------- Command Handlers -----------------
 
 function cmdHelp() {
@@ -684,6 +721,7 @@ function cmdHelp() {
   step("");
   info("reset [path]         new device id, new session ids, clear errors and today's egress ledger");
   info("reset [path] --dry   show what the session re-id would touch");
+  info("unblock              recovery: new router address + reset + live probe");
   info("identity [rotate]    show or rotate the virtual device identity");
   info("identity restore     drop the virtual identity, system files never touched");
   info("block                egress blocks seen today, and which are spent");
@@ -962,27 +1000,38 @@ async function cmdUsage(args = [], recordIp = true) {
   showFreeLimitReport(report, row?.lastStatus === 200 ? row.lastResponseAt : "");
 
   if (deep) {
-    step("");
-    step("app check");
-    info("this attempts one real message using the selected free model");
-    const app = invokeAppProbe("", report?.latest?.model || "");
-    if (app.model) info(`probe model: ${app.model}`);
-    if (app.ok) {
-      if (ip && ip !== "unavailable") egress.record({ ip, status: 200, retryAfter: 0 });
-      ok("OPEN - the app answered on this connection");
-    } else if (app.blocked) {
-      if (ip && ip !== "unavailable") egress.record({ ip, status: 429, retryAfter: app.retryAfter || 0 });
-      bad("HTTP 429 - the server refused the probe");
-      process.exitCode = 1;
-      showFreeLimitReport(readFreeLimitReport(args));
-    } else {
-      warn(`unconfirmed - ${app.reason}`);
-      process.exitCode = 2;
-    }
+    await runAppProbe(args);
   }
 
   step("");
   info("use usage --check to test a real request or model to select an available provider");
+}
+
+async function cmdUnblock(args = []) {
+  step("==> unblock (free-limit recovery)");
+  const cfg = getConfig();
+  const manual = !cfg.proxy && (!Array.isArray(cfg.proxyPool) || !cfg.proxyPool.length);
+  const lastIp = String(cfg.lastIp || "").trim();
+  const ipNow = await getEgressIp(cfg.proxy, true);
+  info(`egress ip now : ${ipNow || "unknown"}`);
+  info(`egress ip last: ${lastIp || "unknown"}`);
+
+  if (lastIp && lastIp !== "unavailable" && (ipNow === "unavailable" || ipNow === lastIp)) {
+    warn("still on the last recorded address");
+    if (manual) {
+      warn("restart your router now, then run this command again");
+      info("the new address is checked automatically on the next run");
+    } else {
+      warn("rotate the route first: opencode-unlimited proxy next, then run this command again");
+    }
+    console.log("ACTION: RESTART_ROUTER");
+    process.exitCode = 2;
+    return;
+  }
+
+  step("");
+  await cmdReset(args);
+  await runAppProbe(args);
 }
 
 function cmdClear(args = []) {
@@ -1699,6 +1748,9 @@ async function main() {
       break;
     case "reset":
       await cmdReset(rest);
+      break;
+    case "unblock":
+      await cmdUnblock(rest);
       break;
     case "clear":
       cmdClear(rest);
