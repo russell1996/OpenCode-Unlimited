@@ -1,7 +1,12 @@
 identity.json
 unlimited.json
+unlimited-identity.json
+unlimited-egress.json
+unlimited-info.json
+unlimited-ip.json
 unlimited-bridge.pid
 unlimited-bridge.log
+unlimited-bridge.upstream
 node_modules/
 dist/
 scoop/
