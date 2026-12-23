@@ -22,6 +22,8 @@
 
 Дополнительная ценность: `tor rotate` даёт новый egress-IP для free-моделей **без перезагрузки роутера** (NEWNYM).
 
+Ручное управление — из **VS Code**: расширение (status bar + команды), которое вызывает те же CLI-команды.
+
 ## Не цели (YAGNI)
 
 - Автоустановка tor (детект бинаря + подсказка `sudo pacman -S tor` / `apt install tor` / `brew install tor`).
@@ -80,7 +82,7 @@ opencode-unlimited tor status
 3. `waitBootstrap` (поллинг `GETINFO status/bootstrap-phase` через control port, ≤60 c; fallback: лог содержит `Bootstrapped 100%`).
 4. Цикл охоты ≤N итераций:
    - `exitIp = getEgressIp("socks5h://127.0.0.1:<socks>")` (curl через socks; новая цепь на запрос → виден текущий exit);
-   - проб: `curl --socks5-hostname 127.0.0.1:<socks> https://opencode.ai/zen/v1/chat/completions`, тело `{"model": M, "messages": [{"role":"user","content":"ping"}], "max_tokens": 1}`, где M — модель по умолчанию из раздела «Команды»;
+   - проб: `curl --socks5-hostname 127.0.0.1:<socks> <GATEWAY>`, где `GATEWAY = "https://opencode.ai/inference/openai/v1/chat/completions"` (существующая константа в bin), тело `{"model": M, "messages": [{"role":"user","content":"ping"}], "max_tokens": 1}`, где M — модель по умолчанию из раздела «Команды». Оба эндпоинта (`GATEWAY`, `/zen/v1/chat/completions`) проверены живьём через тор 23.12: отвечают 429 FreeUsageLimitError на сгоревшем exit;
    - **200** → выход найден, выход из цикла (проб расходует 1 сообщение пула exit'а — это общий пул, не пользовательский);
    - **429/5xx/сетевая ошибка** → `egress.record({ip: exitIp, status: 429})` в ledger, `SIGNAL NEWNYM`, ожидание смены exit (поллинг `exitIp != old`, ≤30 c) → следующая итерация.
 5. Провал после N: **авто-откат** — `stopManaged` (если запускали в этом вызове; adopted-тор не трогаем), бридж ещё не стартовал, сервис не тронут (остаётся на direct), вывод:
@@ -99,6 +101,8 @@ opencode-unlimited tor status
 ### R5. `tor status`
 
 Вывод (info-строки): тор (running/stopped, managed/system/browser, socks+control порты, pid, bootstrap %), бридж (up/down, режим split/direct), текущий exit через socks + его состояние в ledger (open/refused), direct IP, `cfg.ipMode`, `torHosts`, модель по умолчанию для проба.
+
+Флаг `--json`: одна строка JSON `{"mode","torRunning","torMode","bootstrap","exit","direct","bridgeUp"}` (используется VS Code-расширением; `exit`/`direct` — свежие замеры через curl).
 
 ### R6. Состояние и совместимость с миграционным shim
 
@@ -125,6 +129,22 @@ opencode-unlimited tor status
 
 README: строки `tor on|off|rotate|status` в таблице команд; секция «How Tor mode works» (split-маршрутизация, охота за чистым exit, почему pубличные выходы часто сгоревшие, `rotate` как альтернатива перезагрузке роутера); troubleshooting-строка «free models 429 through tor → `tor rotate`, затем `tor off` + `unblock`/`proxy pool`».
 
+### R11. VS Code-расширение (ручка)
+
+Каталог `vscode/` в репо, CommonJS, **без npm-зависимостей и без build-шага**:
+
+- `package.json` — манифест расширения: 4 команды `OpenCode Unlimited: Tor On|Off|Rotate|Status` (id `opencodeUnlimited.torOn` и т.д.), настройка `opencodeUnlimited.cliPath` (путь к CLI, по умолчанию `opencode-unlimited` из PATH), `engines.vscode ^1.75.0`, категория «Other».
+- `extension.js` (~150 строк):
+  - OutputChannel «OpenCode Unlimited»;
+  - статус-бар item (лево): каждые 30 с + после каждой команды запускает `tor status --json` и рисует:
+    - `mode !== "tor"` → `$(circle-large-outline) tor: off`;
+    - `mode === "tor" && torRunning && exit` → `$(lock) TOR: on  <exit>` (зелёный; tooltip: direct IP, тор-режим, bootstrap);
+    - `mode === "tor"` но тор/бридж мёртв → `$(warning) tor: broken — on to recover`;
+  - клик по item → QuickPick (On / Off / Rotate / Status);
+  - команды: `child_process.spawn` CLI c подкомандой, стрим stdout в OutputChannel (открывается при запуске команды), по завершении — перезапрос статуса; защита от параллельного запуска (флаг busy → «already running»).
+- `README.md` в `vscode/`: сборка `npx --yes @vscode/vsce package` (артефакт `.vsix` в корне `vscode/`, gitignored) и установка «Developer: Install from VSIX» / `code --install-extension <vsix>`.
+- Тесты в suite: синтаксис `node --check vscode/extension.js` + `JSON.parse` манифеста + проверка, что все 4 команды в манифесте зарегистрированы в `extension.js` (grep по id). Живьём: F5/установка vsix — в live-верификации.
+
 ## Архитектура
 
 | Единица | Что делает | Зависимости |
@@ -133,6 +153,7 @@ README: строки `tor on|off|rotate|status` в таблице команд; 
 | `lib/proxy-bridge.js` (расширение) | `--tor-hosts` → `shouldUseTor(host,hosts)`; matched → dialUpstream (socks5h/http), unmatched → direct `net.connect`; без флага — как сейчас | существующий код |
 | `cmdTor` в `bin/opencode-unlimited` | оркестрация: hunt (`planNextStep` — чистая функция), бридж, env, verify, ledger, статус | lib/tor.js, egress.js, существующие хелперы |
 | `Cmd-Tor` в `.ps1` | зеркало cmdTor | curl.exe, node, .NET socket |
+| `vscode/extension.js` + манифест | статус-бар + 4 команды → CLI `tor ...` | vscode API, child_process |
 
 Поток `tor on`: `findTor → detect/start → bootstrap → [exitIp → probe → 200? | NEWNYM]×N → (ok: bridge+env+restart+verify+save) | (fail: rollback+report)`.
 
@@ -163,8 +184,16 @@ README: строки `tor on|off|rotate|status` в таблице команд; 
 2. `tor on` — реальный hunt (может занять 1–3 мин; честный исход, если все выходы сгорели — R3.5); при успехе: `tor status` показывает exit, direct IP остаётся `5.34.82.32`, free-модель отвечает через тор (проверить реальной сессией, с согласованием пользователя — рестарт сервиса затрагивает живые сессии).
 3. `tor rotate` → новый exit, без рестарта сервиса.
 4. `tor off` → direct IP прежний, бриджа нет, managed-тора нет, сессии работают как до эксперимента.
-5. Коммиты + push в `russell1996/OpenCode-Unlimited` (практика пользователя: изменения заливать в GitHub).
+5. Сборка `vscode/*.vsix` (`npx @vscode/vsce package`), установка в VS Code пользователя, проверка status bar (off → on → exit IP → off).
+6. Коммиты + push в `russell1996/OpenCode-Unlimited` (практика пользователя: изменения заливать в GitHub).
 
 ## Версия
 
-Бамп патч-версии в `package.json` (и в PS1, если версия дублируется) в фич-коммите.
+Minor-бамп `1.0.2 → 1.1.0` в `package.json` и в константе `TOOL_VERSION` (bin/opencode-unlimited, строка 16); если версия дублируется в PS1 — туда тоже.
+
+## Структура каталога после фичи
+
+- `lib/tor.js` (новый)
+- `lib/proxy-bridge.js` (расширен: `--tor-hosts`, `shouldUseTor`, `dialDirect`)
+- `vscode/package.json`, `vscode/extension.js`, `vscode/README.md` (новые)
+- изменения: `bin/opencode-unlimited`, `bin/opencode-unlimited.ps1`, `test/suite.test.js`, `README.md`, `package.json`
