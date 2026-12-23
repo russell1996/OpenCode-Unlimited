@@ -333,6 +333,7 @@ function startBridge(cfg) {
   ensureDir(path.dirname(logFile));
   const logFd = fs.openSync(logFile, "a");
   const args = [bridgeJs, "--listen", `127.0.0.1:${cfg.bridgePort}`, "--upstream", cfg.proxy, "--log", logFile];
+  if (cfg.ipMode === "tor") args.push("--tor-hosts", (cfg.torHosts || ["opencode.ai"]).join(","));
 
   try {
     const child = child_process.spawn(process.execPath, args, {
@@ -1698,6 +1699,41 @@ function defaultProbeModel(cfg) {
   return bare && bare.endsWith("-free") ? bare : DEFAULT_MODEL;
 }
 
+async function probeFreeModel(socksHost, socksPort, model) {
+  const curl = getCurl();
+  if (!curl) {
+    bad("curl not found, tor probing requires curl");
+    return -1;
+  }
+  const body = JSON.stringify({ model, messages: [{ role: "user", content: "ping" }], max_tokens: 1 });
+  try {
+    const code = child_process.execFileSync(
+      curl,
+      [
+        "-s", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "60",
+        "--socks5-hostname", `${socksHost}:${socksPort}`,
+        GATEWAY,
+        "-H", "Content-Type: application/json",
+        "-d", body,
+      ],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
+    ).trim();
+    return Number(code) || 0;
+  } catch {
+    return 0;
+  }
+}
+
+async function waitExitChange(socksHost, socksPort, oldIp, timeoutMs = 30000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 2000));
+    const ip = await getEgressIp(`socks5h://${socksHost}:${socksPort}`, true);
+    if (ip && ip !== "unavailable" && ip !== oldIp) return ip;
+  }
+  return "";
+}
+
 async function torOff() {
   const cfg = getConfig();
   let torState;
@@ -1763,20 +1799,161 @@ async function torStatus(args = []) {
   info(`direct ip : ${direct && direct !== "unavailable" ? direct : "unknown"}`);
 }
 
+async function torOn(args) {
+  const { tries, model } = parseTorArgs(args);
+  const cfg = getConfig();
+  if (cfg.ipMode === "tor" && getBridgePid() > 0) {
+    info(`tor already on, exit ${cfg.torExit || "unknown"}`);
+    info("if free models refuse, run: opencode-unlimited tor rotate");
+    return;
+  }
+  if (cfg.ipMode === "proxy" || cfg.ipMode === "warp") {
+    bad(`another route is active (${cfg.ipMode}), run 'proxy off' or 'warp off' first`);
+    return;
+  }
+
+  let torState;
+  try {
+    torState = await torLib.detectRunning();
+    if (!torState.running) {
+      const bin = torLib.findTorBinary();
+      if (!bin) {
+        bad(`tor binary not found (${torLib.installHint()})`);
+        return;
+      }
+      step("starting managed tor");
+      torState = await torLib.startManaged({ onProgress: (b) => info(`tor bootstrap ${b.progress}%`) });
+      cfg.torMode = "managed";
+    } else {
+      cfg.torMode = torState.mode;
+      info(`using ${torState.mode} tor (socks 127.0.0.1:${torState.socksPort})`);
+      if (torState.mode !== "managed") {
+        await torLib.waitBootstrapped(torState, { timeoutMs: 60000 });
+      }
+    }
+  } catch (err) {
+    bad(`tor failed to start: ${err.message}`);
+    if (cfg.torMode === "managed") torLib.stopManaged();
+    return;
+  }
+
+  const socksHost = torState.host || "127.0.0.1";
+  const socksPort = Number(torState.socksPort);
+  const probeModel = model || defaultProbeModel(cfg);
+  step(`hunting for an open free-model exit (max ${tries})`);
+  const directBefore = await getEgressIp("", true);
+
+  let found = null;
+  for (let attempt = 1; attempt <= tries && !found; attempt += 1) {
+    const exitIp = await getEgressIp(`socks5h://${socksHost}:${socksPort}`, true);
+    const status = await probeFreeModel(socksHost, socksPort, probeModel);
+    info(`attempt ${attempt}/${tries}: exit ${exitIp || "unknown"} -> ${status}`);
+    const plan = torLib.planNextStep({ status, attempt, maxTries: tries });
+    if (plan === "ok") {
+      found = { exitIp: exitIp && exitIp !== "unavailable" ? exitIp : "", attempt };
+      break;
+    }
+    if (plan === "rollback") break;
+    if (exitIp && exitIp !== "unavailable") egress.record({ ip: exitIp, status: 429, retryAfter: 0 });
+    const signaled = await torLib.sendNewnym(torState.controlPort, torState.cookieFile);
+    info(signaled ? "NEWNYM sent, waiting for a new exit" : "NEWNYM unavailable (no control port), waiting for a new exit");
+    await waitExitChange(socksHost, socksPort, exitIp || "", 30000);
+  }
+
+  if (!found) {
+    if (cfg.torMode === "managed") torLib.stopManaged();
+    bad(`no open tor exit after ${tries} attempts (shared exits' free pools are spent)`);
+    info("options: wait for pools to reset, restart your router (opencode-unlimited unblock), or add your own proxy (opencode-unlimited proxy pool add socks5://...)");
+    return;
+  }
+
+  egress.record({ ip: found.exitIp, status: 200, retryAfter: 0 });
+  cfg.proxy = `socks5h://${socksHost}:${socksPort}`;
+  cfg.ipMode = "tor";
+  cfg.torSocksPort = socksPort;
+  cfg.torControlPort = Number(torState.controlPort || 0);
+  if (!Array.isArray(cfg.torHosts) || !cfg.torHosts.length) cfg.torHosts = ["opencode.ai"];
+  cfg.torExit = found.exitIp;
+  cfg.torExitAt = new Date().toISOString();
+  cfg.lastIp = found.exitIp;
+  saveConfig(cfg);
+
+  if (!applyProxy(cfg)) {
+    stopBridge();
+    if (cfg.torMode === "managed") torLib.stopManaged();
+    cfg.proxy = "";
+    cfg.ipMode = "manual";
+    cfg.torExit = "";
+    saveConfig(cfg);
+    bad("bridge upstream not answering after switch, rolled back to direct egress");
+    return;
+  }
+  restartService();
+
+  const directAfter = await getEgressIp("", true);
+  if (directBefore && directAfter && directBefore !== "unavailable" && directAfter !== "unavailable" && directBefore !== directAfter) {
+    warn(`direct egress changed unexpectedly: ${directBefore} -> ${directAfter}`);
+  }
+  ok(`tor exit open: ${found.exitIp} (attempt ${found.attempt}/${tries})`);
+  ok("opencode.ai routed through tor, everything else direct");
+  info("new exit without router restart: opencode-unlimited tor rotate");
+}
+
+async function torRotate(args) {
+  const { tries, model } = parseTorArgs(args);
+  const cfg = getConfig();
+  if (cfg.ipMode !== "tor") {
+    bad("tor is not on, run: opencode-unlimited tor on");
+    return;
+  }
+  let torState;
+  try {
+    torState = await torLib.detectRunning();
+  } catch {
+    torState = { running: false, mode: "stopped" };
+  }
+  if (!torState.running) {
+    bad("tor not running, run 'tor on' to recover");
+    return;
+  }
+  const socksHost = torState.host || "127.0.0.1";
+  const socksPort = Number(torState.socksPort);
+  const probeModel = model || defaultProbeModel(cfg);
+  let current = cfg.torExit || "";
+
+  for (let attempt = 1; attempt <= tries; attempt += 1) {
+    const signaled = await torLib.sendNewnym(torState.controlPort, torState.cookieFile);
+    if (!signaled) {
+      bad("NEWNYM unavailable (no control port on this tor), cannot rotate");
+      return;
+    }
+    const exitIp = (await waitExitChange(socksHost, socksPort, current, 30000)) ||
+      (await getEgressIp(`socks5h://${socksHost}:${socksPort}`, true));
+    const status = exitIp && exitIp !== "unavailable"
+      ? await probeFreeModel(socksHost, socksPort, probeModel)
+      : 0;
+    info(`rotate ${attempt}/${tries}: exit ${exitIp || "unknown"} -> ${status}`);
+    if (status === 200 && exitIp && exitIp !== "unavailable") {
+      egress.record({ ip: exitIp, status: 200, retryAfter: 0 });
+      cfg.torExit = exitIp;
+      cfg.torExitAt = new Date().toISOString();
+      saveConfig(cfg);
+      ok(`new tor exit: ${exitIp}`);
+      return;
+    }
+    if (exitIp && exitIp !== "unavailable") egress.record({ ip: exitIp, status: 429, retryAfter: 0 });
+    if (exitIp && exitIp !== "unavailable") current = exitIp;
+  }
+  bad("all new exits spent, rolling back to direct egress");
+  await torOff();
+}
+
 async function cmdTor(args = []) {
   const sub = String(args[0] || "status").toLowerCase();
   if (sub === "off") return torOff();
   if (sub === "status") return torStatus(args.slice(1));
-  if (sub === "on") {
-    bad("tor on is being implemented, use: opencode-unlimited tor status");
-    process.exitCode = 2;
-    return;
-  }
-  if (sub === "rotate") {
-    bad("tor rotate is being implemented, use: opencode-unlimited tor status");
-    process.exitCode = 2;
-    return;
-  }
+  if (sub === "on") return torOn(args.slice(1));
+  if (sub === "rotate") return torRotate(args.slice(1));
   bad(`unknown tor subcommand: ${sub} (use on|off|rotate|status)`);
   process.exitCode = 2;
 }
