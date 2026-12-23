@@ -633,6 +633,98 @@ test("tor lib: planNextStep, binary detection, free port, newnym via fake contro
   }
 });
 
+test("tor off restores direct egress and clears tor state from any condition", () => {
+  const sb = makeSandbox();
+  try {
+    const stateFile = path.join(sb.xdgCfg, "opencode", "unlimited.json");
+    fs.writeFileSync(stateFile, JSON.stringify({
+      ipMode: "tor",
+      proxy: "socks5h://127.0.0.1:19050",
+      torSocksPort: 19050,
+      torControlPort: 19051,
+      torMode: "managed",
+      torHosts: ["opencode.ai"],
+      torExit: "203.0.113.77",
+      model: "example-free",
+    }));
+    const mockCurl = path.join(sb.root, "mock-curl.cjs");
+    fs.writeFileSync(mockCurl, `
+      const child = require("node:child_process");
+      const exec = child.execFileSync;
+      child.execFileSync = (command, args, options) => {
+        if (command === "curl" || command === "curl.exe") {
+          if (args.includes("--proxy")) process.exit(42);
+          return "ip=203.0.113.2\\n";
+        }
+        return exec(command, args, options);
+      };
+    `);
+    const res = child_process.spawnSync(process.execPath, ["--require", mockCurl, CLI, "tor", "off"], {
+      env: { ...sb.env, OPENCODE_BIN: process.execPath }, encoding: "utf8",
+    });
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+    assert.ok(res.stdout.includes("tor off, direct egress (203.0.113.2)"), res.stdout);
+    const cfg = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+    assert.equal(cfg.ipMode, "manual");
+    assert.equal(cfg.proxy, "");
+    assert.equal(cfg.torExit, "");
+    assert.equal(cfg.model, "example-free");
+  } finally {
+    fs.rmSync(sb.root, { recursive: true, force: true });
+  }
+});
+
+test("tor status --json reports machine-readable shape", () => {
+  const sb = makeSandbox();
+  try {
+    const mockCurl = path.join(sb.root, "mock-curl.cjs");
+    fs.writeFileSync(mockCurl, `
+      const child = require("node:child_process");
+      const exec = child.execFileSync;
+      child.execFileSync = (command, args, options) => {
+        if (command === "curl" || command === "curl.exe") return "ip=203.0.113.2\\n";
+        return exec(command, args, options);
+      };
+    `);
+    const res = child_process.spawnSync(process.execPath, ["--require", mockCurl, CLI, "tor", "status", "--json"], {
+      env: { ...sb.env, OPENCODE_BIN: process.execPath }, encoding: "utf8",
+    });
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+    const out = JSON.parse(res.stdout.trim().split("\n").pop());
+    assert.equal(out.mode, "manual");
+    assert.equal(out.torRunning, false);
+    assert.equal(out.bridgeUp, false);
+    assert.equal(out.direct, "203.0.113.2");
+  } finally {
+    fs.rmSync(sb.root, { recursive: true, force: true });
+  }
+});
+
+test("new-format tor config survives the legacy migration shim", () => {
+  const sb = makeSandbox();
+  try {
+    const stateFile = path.join(sb.xdgCfg, "opencode", "unlimited.json");
+    fs.writeFileSync(stateFile, JSON.stringify({
+      ipMode: "tor",
+      proxy: "socks5h://127.0.0.1:19050",
+      torSocksPort: 19050,
+      torControlPort: 19051,
+      torMode: "system",
+      model: "example-free",
+    }));
+    const res = child_process.spawnSync(process.execPath, [CLI, "proxy", "pool", "show"], {
+      env: { ...sb.env, OPENCODE_BIN: process.execPath }, encoding: "utf8",
+    });
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+    const cfg = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+    assert.equal(cfg.ipMode, "tor");
+    assert.equal(cfg.proxy, "socks5h://127.0.0.1:19050");
+    assert.equal(cfg.model, "example-free");
+  } finally {
+    fs.rmSync(sb.root, { recursive: true, force: true });
+  }
+});
+
 test("legacy Tor configuration migrates to direct manual mode", () => {
   const sb = makeSandbox();
   try {

@@ -12,6 +12,7 @@ const identity = require("../lib/identity.js");
 const egress = require("../lib/egress.js");
 const sessionReid = require("../lib/session-reid.js");
 const modelSwitch = require("../lib/model-switch.js");
+const torLib = require("../lib/tor.js");
 
 const TOOL_VERSION = "1.0.2";
 const DEFAULT_MODEL = "deepseek-v4.1-flash-free";
@@ -142,7 +143,7 @@ function getConfig(dry = false) {
     Object.assign(cfg, saved);
   }
   // Upgrade configurations from the removed routing mode.
-  if (cfg.ipMode === "tor") {
+  if (cfg.ipMode === "tor" && !cfg.torSocksPort) {
     cfg.proxy = "";
     cfg.ipMode = "manual";
     cfg.lastIp = "";
@@ -487,6 +488,7 @@ function installSlashCommands() {
     "opencode-unlimited:reset": { args: "reset", desc: "new device identity, new session ids, clear stuck errors and the egress ledger; pass a folder" },
     "opencode-unlimited:identity": { args: "identity", desc: "show, rotate or restore the virtual device identity" },
     "opencode-unlimited:block": { args: "block", desc: "egress blocks seen today and which are spent" },
+    "opencode-unlimited:tor": { args: "tor", desc: "opencode.ai via tor: on|off|rotate|status" },
     "opencode-unlimited:usage": { args: "usage", desc: "daily free bucket state and the reset clock" },
     "opencode-unlimited:clear": { args: "clear", desc: "strip stored free-limit errors from sessions" },
     "opencode-unlimited:reid": { args: "reid", desc: "mint fresh session ids, keep every message" },
@@ -749,6 +751,7 @@ function cmdHelp() {
   info("proxy pool clear     empty the pool, upstream left as is");
   info("proxy next           jump to the next pooled proxy now");
   info("warp on|off|rotate   Cloudflare WARP path (optional)");
+  info("tor on|off|rotate|status  opencode.ai free models via tor (hunt for an open exit)");
   info("run <args...>        run opencode, rotate on free-limit");
   info("uninstall            remove plugin, slash commands, state");
 }
@@ -1679,6 +1682,105 @@ async function cmdRun(args = []) {
   return 1;
 }
 
+function parseTorArgs(args = []) {
+  const out = { tries: 10, model: "" };
+  for (let i = 0; i < args.length; i += 1) {
+    const a = args[i];
+    if (a === "--tries" || a === "-t") out.tries = Number(args[++i] || 10);
+    else if (a === "--model" || a === "-m") out.model = String(args[++i] || "");
+  }
+  if (!Number.isInteger(out.tries) || out.tries < 1) out.tries = 10;
+  return out;
+}
+
+function defaultProbeModel(cfg) {
+  const bare = String(cfg.model || "").split("/").pop();
+  return bare && bare.endsWith("-free") ? bare : DEFAULT_MODEL;
+}
+
+async function torOff() {
+  const cfg = getConfig();
+  let torState;
+  try {
+    torState = await torLib.detectRunning();
+  } catch {
+    torState = { running: false, mode: "stopped" };
+  }
+  stopBridge();
+  if (torState.running && torState.mode === "managed") {
+    torLib.stopManaged();
+    ok("managed tor stopped");
+  } else if (torState.running) {
+    info(`leaving ${torState.mode} tor running (not started by this tool)`);
+  }
+  cfg.proxy = "";
+  cfg.ipMode = "manual";
+  cfg.torExit = "";
+  cfg.torExitAt = "";
+  saveConfig(cfg);
+  applyProxy(cfg);
+  restartService();
+  const ip = await getEgressIp("", true);
+  ok(`tor off, direct egress${ip && ip !== "unavailable" ? " (" + ip + ")" : ""}`);
+}
+
+async function torStatus(args = []) {
+  const wantJson = args.includes("--json");
+  const cfg = getConfig();
+  let torState;
+  try {
+    torState = await torLib.detectRunning();
+  } catch {
+    torState = { running: false, mode: "stopped" };
+  }
+  let bootstrap = null;
+  if (torState.running && torState.controlPort) {
+    bootstrap = await torLib.getBootstrapProgress(torState.controlPort, torState.cookieFile);
+  }
+  const bridgeUp = getBridgePid() > 0;
+  let exit = "";
+  if (torState.running && torState.socksPort) {
+    exit = await getEgressIp(`socks5h://${torState.host}:${torState.socksPort}`, true);
+  }
+  const direct = await getEgressIp("", true);
+  if (wantJson) {
+    console.log(JSON.stringify({
+      mode: cfg.ipMode,
+      torRunning: torState.running,
+      torMode: torState.mode,
+      bootstrap: bootstrap ? bootstrap.progress : null,
+      exit: exit && exit !== "unavailable" ? exit : cfg.torExit || "",
+      direct: direct && direct !== "unavailable" ? direct : "",
+      bridgeUp,
+    }));
+    return;
+  }
+  info(`ipMode    : ${cfg.ipMode}`);
+  info(`tor       : ${torState.running ? torState.mode + (torState.pid ? ` (pid ${torState.pid})` : "") : "stopped"}`);
+  if (bootstrap) info(`bootstrap : ${bootstrap.progress}% ${bootstrap.summary || ""}`);
+  info(`bridge    : ${bridgeUp ? `up (split: ${(cfg.torHosts || ["opencode.ai"]).join(",")})` : "down"}`);
+  info(`tor exit  : ${exit && exit !== "unavailable" ? exit : cfg.torExit || "unknown"}`);
+  info(`direct ip : ${direct && direct !== "unavailable" ? direct : "unknown"}`);
+}
+
+async function cmdTor(args = []) {
+  const sub = String(args[0] || "status").toLowerCase();
+  if (sub === "off") return torOff();
+  if (sub === "status") return torStatus(args.slice(1));
+  if (sub === "on") {
+    bad("tor on is being implemented, use: opencode-unlimited tor status");
+    process.exitCode = 2;
+    return;
+  }
+  if (sub === "rotate") {
+    bad("tor rotate is being implemented, use: opencode-unlimited tor status");
+    process.exitCode = 2;
+    return;
+  }
+  bad(`unknown tor subcommand: ${sub} (use on|off|rotate|status)`);
+  process.exitCode = 2;
+}
+
 async function cmdStatus() {
   const cfg = getConfig();
   const inf = getOpenCodeInfo();
@@ -1840,6 +1942,9 @@ async function main() {
       break;
     case "warp":
       await cmdWarp(rest);
+      break;
+    case "tor":
+      await cmdTor(rest);
       break;
     case "run":
       process.exitCode = await cmdRun(rest);
