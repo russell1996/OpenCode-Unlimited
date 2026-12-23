@@ -455,6 +455,124 @@ test("proxy-bridge relays half-closed CONNECT tunnels and closes sockets on 400/
   }
 });
 
+test("proxy-bridge shouldUseTor matches suffix hosts only", () => {
+  const { shouldUseTor } = require(path.join(REPO, "lib", "proxy-bridge.js"));
+  const hosts = ["opencode.ai"];
+  assert.equal(shouldUseTor("opencode.ai", hosts), true);
+  assert.equal(shouldUseTor("models.opencode.ai", hosts), true);
+  assert.equal(shouldUseTor("llm.alem.ai", hosts), false);
+  assert.equal(shouldUseTor("notopencode.ai", hosts), false);
+  assert.equal(shouldUseTor("1.2.3.4", hosts), false);
+  assert.equal(shouldUseTor("", hosts), false);
+  assert.equal(shouldUseTor("opencode.ai", []), false);
+});
+
+test("proxy-bridge split mode routes matched hosts via upstream and others direct", async () => {
+  const { start } = require(path.join(REPO, "lib", "proxy-bridge.js"));
+
+  const direct = net.createServer({ allowHalfOpen: true }, (sock) => {
+    sock.pipe(sock);
+    sock.on("error", () => {});
+  });
+  await new Promise((r) => direct.listen(0, "127.0.0.1", r));
+  const directPort = direct.address().port;
+
+  const socksSeen = [];
+  const socks = net.createServer({ allowHalfOpen: true }, (client) => {
+    let stage = "greeting";
+    let buf = Buffer.alloc(0);
+    let remote = null;
+    client.on("error", () => remote && remote.destroy());
+    const onData = (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      if (stage === "greeting" && buf.length >= 3) {
+        buf = buf.subarray(3);
+        client.write(Buffer.from([0x05, 0x00]));
+        stage = "req";
+      }
+      if (stage === "req" && buf.length >= 7) {
+        const len = buf[4];
+        if (buf.length < 5 + len + 2) return;
+        socksSeen.push(buf.subarray(5, 5 + len).toString("utf8"));
+        buf = buf.subarray(7 + len);
+        client.removeListener("data", onData);
+        remote = net.connect({ host: "127.0.0.1", port: directPort, allowHalfOpen: true }, () => {
+          client.write(Buffer.from([0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0]));
+          if (buf.length) remote.write(buf);
+          client.pipe(remote);
+          remote.pipe(client);
+        });
+        remote.on("error", () => client.destroy());
+        client.on("close", () => remote.destroy());
+        remote.on("close", () => client.destroy());
+      }
+    };
+    client.on("data", onData);
+  });
+  await new Promise((r) => socks.listen(0, "127.0.0.1", r));
+  const socksPort = socks.address().port;
+
+  const bridgePort = await new Promise((resolve) => {
+    const s = net.createServer();
+    s.listen(0, "127.0.0.1", () => {
+      const p = s.address().port;
+      s.close(() => resolve(p));
+    });
+  });
+
+  const bridge = start({ listen: `127.0.0.1:${bridgePort}`, upstream: `socks5://127.0.0.1:${socksPort}`, logPath: "", torHosts: ["opencode.ai"] });
+  await new Promise((r) => setTimeout(r, 50));
+
+  try {
+    const torConn = await new Promise((resolve, reject) => {
+      const s = net.connect({ host: "127.0.0.1", port: bridgePort }, () => {
+        s.write("CONNECT opencode.ai:443 HTTP/1.1\r\nHost: opencode.ai:443\r\n\r\n");
+      });
+      let d = "";
+      s.on("data", (c) => {
+        d += c.toString();
+        if (d.includes("\r\n\r\n")) { s.destroy(); resolve(d); }
+      });
+      s.on("error", reject);
+    });
+    assert.ok(torConn.startsWith("HTTP/1.1 200"), torConn);
+
+    const payload = Buffer.alloc(32 * 1024, 0x42);
+    const echoed = await new Promise((resolve, reject) => {
+      const s = net.connect({ host: "127.0.0.1", port: bridgePort }, () => {
+        s.write(`CONNECT 127.0.0.1:${directPort} HTTP/1.1\r\nHost: 127.0.0.1:${directPort}\r\n\r\n`);
+      });
+      let established = false;
+      let head = Buffer.alloc(0);
+      let body = Buffer.alloc(0);
+      s.on("data", (c) => {
+        if (!established) {
+          head = Buffer.concat([head, c]);
+          const idx = head.indexOf("\r\n\r\n");
+          if (idx < 0) return;
+          established = true;
+          const rest = head.subarray(idx + 4);
+          if (rest.length) body = Buffer.concat([body, rest]);
+          s.end(payload);
+        } else {
+          body = Buffer.concat([body, c]);
+        }
+        if (established && body.length >= payload.length) { s.destroy(); resolve(body); }
+      });
+      s.on("error", reject);
+    });
+    assert.ok(echoed.equals(payload));
+
+    await new Promise((r) => setTimeout(r, 50));
+    assert.ok(socksSeen.includes("opencode.ai"), JSON.stringify(socksSeen));
+    assert.ok(!socksSeen.includes("127.0.0.1"), JSON.stringify(socksSeen));
+  } finally {
+    await new Promise((r) => bridge.close(r));
+    await new Promise((r) => socks.close(r));
+    await new Promise((r) => direct.close(r));
+  }
+});
+
 test("legacy Tor configuration migrates to direct manual mode", () => {
   const sb = makeSandbox();
   try {

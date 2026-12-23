@@ -61,7 +61,8 @@ test("proxy-bridge split mode routes matched hosts via upstream and others direc
   const socks = net.createServer({ allowHalfOpen: true }, (client) => {
     let stage = "greeting";
     let buf = Buffer.alloc(0);
-    client.on("error", () => {});
+    let remote = null;
+    client.on("error", () => remote && remote.destroy());
     const onData = (chunk) => {
       buf = Buffer.concat([buf, chunk]);
       if (stage === "greeting" && buf.length >= 3) {
@@ -73,7 +74,17 @@ test("proxy-bridge split mode routes matched hosts via upstream and others direc
         const len = buf[4];
         if (buf.length < 5 + len + 2) return;
         socksSeen.push(buf.subarray(5, 5 + len).toString("utf8"));
-        client.write(Buffer.from([0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0]));
+        buf = buf.subarray(7 + len);
+        client.removeListener("data", onData);
+        remote = net.connect({ host: "127.0.0.1", port: directPort, allowHalfOpen: true }, () => {
+          client.write(Buffer.from([0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0]));
+          if (buf.length) remote.write(buf);
+          client.pipe(remote);
+          remote.pipe(client);
+        });
+        remote.on("error", () => client.destroy());
+        client.on("close", () => remote.destroy());
+        remote.on("close", () => client.destroy());
       }
     };
     client.on("data", onData);
@@ -147,6 +158,8 @@ test("proxy-bridge split mode routes matched hosts via upstream and others direc
 
 Run: `node --test test/suite.test.js`
 Expected: оба новых теста FAIL («shouldUseTor is not a function» / split-тест: 127.0.0.1 уходит в socks и/или echo не совпадает).
+
+> **Важно (найден live при исполнении):** fake-socks в тесте обязан вести себя как реальный терминатор туннеля: после handshake открыть `remote` на живой echo-сервер и `pipe` в обе стороны, как в существующем тесте (строки 362-393). Упрощённый вариант «ответить success и оставить сокет» вешает `bridge.close()`: EOF-каскад замыкается только когда терминатор (self-pipe) сам закрывается на EOF и возвращает FIN по всей цепи. Реальный tor+opencode.ai — нормальный терминатор, в проде это не воспроизводится.
 
 - [ ] **Step 1.3: Реализуем в `lib/proxy-bridge.js`**
 
@@ -226,7 +239,7 @@ function dialDirect(target, log) {
 - [ ] **Step 1.4: Запускаем, видим PASS + весь suite зелёный**
 
 Run: `npm test`
-Expected: все тесты PASS (26 старых + 2 новых = 28).
+Expected: все тесты PASS (24 старых + 2 новых = 26).
 
 - [ ] **Step 1.5: Commit**
 
@@ -356,7 +369,7 @@ module.exports = {
 - [ ] **Step 2.7: Запускаем, видим PASS + suite зелёный**
 
 Run: `npm test`
-Expected: все PASS (29 тестов).
+Expected: все PASS (27 тестов).
 
 - [ ] **Step 2.8: Commit**
 
@@ -606,7 +619,7 @@ async function cmdTor(args = []) {
 - [ ] **Step 3.4: Запускаем, видим PASS + suite зелёный**
 
 Run: `npm test`
-Expected: все PASS (32 теста).
+Expected: все PASS (30 тестов).
 
 - [ ] **Step 3.5: Commit**
 
@@ -840,7 +853,7 @@ async function torRotate(args) {
 - [ ] **Step 4.6: Запускаем**
 
 Run: `npm test`
-Expected: `node --check bin/opencode-unlimited` OK, весь suite зелёный (32 теста).
+Expected: `node --check bin/opencode-unlimited` OK, весь suite зелёный (30 тестов).
 
 - [ ] **Step 4.7: Commit**
 
@@ -916,7 +929,7 @@ Hint покрывается live-верификацией (Task 9), отдель
 - [ ] **Step 5.4: Запускаем, видим PASS + suite зелёный**
 
 Run: `npm test`
-Expected: 33 теста, все PASS.
+Expected: 31 тест, все PASS.
 
 - [ ] **Step 5.5: Commit**
 
@@ -1264,7 +1277,7 @@ spent too, `tor off` restores direct egress, then use `unblock` (router) or your
 - [ ] **Step 7.3: Проверка**
 
 Run: `npm test`
-Expected: зелёный (33 теста).
+Expected: зелёный (31 тест).
 
 - [ ] **Step 7.4: Commit**
 
@@ -1504,7 +1517,7 @@ code --install-extension opencode-unlimited-vscode-1.1.0.vsix
 
 - [ ] **Step 8.7: Запускаем, видим PASS + suite зелёный; собираем vsix**
 
-Run: `npm test` → все PASS (34 теста).
+Run: `npm test` → все PASS (32 теста).
 ```bash
 cd vscode && npx --yes @vscode/vsce package --allow-missing-repository
 ```
@@ -1533,7 +1546,7 @@ pkill -f "tor-test/torrc" || true
 - [ ] **Step 9.2: Suite**
 
 Run: `npm test`
-Expected: 34 теста, все PASS.
+Expected: 32 теста, все PASS.
 
 - [ ] **Step 9.3: `tor on` (живьём; рестартится opencode-сервис — предупредить пользователя)**
 
