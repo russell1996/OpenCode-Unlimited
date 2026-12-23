@@ -1,0 +1,29 @@
+{
+  "name": "opencode-unlimited-vscode",
+  "displayName": "OpenCode Unlimited",
+  "description": "Tor on/off control for opencode-unlimited: status bar + palette commands (opencode.ai free models via tor).",
+  "version": "1.1.0",
+  "publisher": "russell1996",
+  "engines": { "vscode": "^1.75.0" },
+  "categories": ["Other"],
+  "activationEvents": ["onStartupFinished"],
+  "main": "./extension.js",
+  "contributes": {
+    "commands": [
+      { "command": "opencodeUnlimited.torOn", "title": "OpenCode Unlimited: Tor On" },
+      { "command": "opencodeUnlimited.torOff", "title": "OpenCode Unlimited: Tor Off" },
+      { "command": "opencodeUnlimited.torRotate", "title": "OpenCode Unlimited: Tor Rotate" },
+      { "command": "opencodeUnlimited.torStatus", "title": "OpenCode Unlimited: Tor Status" }
+    ],
+    "configuration": {
+      "title": "OpenCode Unlimited",
+      "properties": {
+        "opencodeUnlimited.cliPath": {
+          "type": "string",
+          "default": "opencode-unlimited",
+          "description": "Path to the opencode-unlimited CLI (or 'opencode-unlimited' to use PATH)."
+        }
+      }
+    }
+  }
+}

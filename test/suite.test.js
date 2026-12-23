@@ -760,6 +760,21 @@ test("status prints the tor exit line when tor mode is active", () => {
   }
 });
 
+test("vscode extension: manifest commands match extension.js wiring", () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(REPO, "vscode", "package.json"), "utf8"));
+  const ids = manifest.contributes.commands.map((c) => c.command);
+  assert.deepEqual(ids.sort(), [
+    "opencodeUnlimited.torOff",
+    "opencodeUnlimited.torOn",
+    "opencodeUnlimited.torRotate",
+    "opencodeUnlimited.torStatus",
+  ]);
+  const ext = fs.readFileSync(path.join(REPO, "vscode", "extension.js"), "utf8");
+  for (const id of ids) assert.ok(ext.includes(id), `extension.js missing ${id}`);
+  const check = child_process.spawnSync(process.execPath, ["--check", path.join(REPO, "vscode", "extension.js")], { encoding: "utf8" });
+  assert.equal(check.status, 0, check.stderr);
+});
+
 test("legacy Tor configuration migrates to direct manual mode", () => {
   const sb = makeSandbox();
   try {

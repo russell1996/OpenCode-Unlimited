@@ -10,3 +10,4 @@ unlimited-bridge.upstream
 node_modules/
 dist/
 scoop/
+vscode/*.vsix
