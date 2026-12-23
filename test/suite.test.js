@@ -653,7 +653,7 @@ test("tor off restores direct egress and clears tor state from any condition", (
       const exec = child.execFileSync;
       child.execFileSync = (command, args, options) => {
         if (command === "curl" || command === "curl.exe") {
-          if (args.includes("--proxy")) process.exit(42);
+          if (args.includes("--proxy")) { const e = new Error("mock curl: proxy refused"); e.code = 42; throw e; }
           return "ip=203.0.113.2\\n";
         }
         return exec(command, args, options);
@@ -725,6 +725,41 @@ test("new-format tor config survives the legacy migration shim", () => {
   }
 });
 
+test("status prints the tor exit line when tor mode is active", () => {
+  const sb = makeSandbox();
+  try {
+    const stateFile = path.join(sb.xdgCfg, "opencode", "unlimited.json");
+    fs.writeFileSync(stateFile, JSON.stringify({
+      ipMode: "tor",
+      proxy: "socks5h://127.0.0.1:19050",
+      torSocksPort: 19050,
+      torControlPort: 19051,
+      torMode: "system",
+      torExit: "203.0.113.77",
+      model: "example-free",
+    }));
+    const mockCurl = path.join(sb.root, "mock-curl.cjs");
+    fs.writeFileSync(mockCurl, `
+      const child = require("node:child_process");
+      const exec = child.execFileSync;
+      child.execFileSync = (command, args, options) => {
+        if (command === "curl" || command === "curl.exe") {
+          if (args.includes("--proxy")) { const e = new Error("mock curl: proxy refused"); e.code = 42; throw e; }
+          return "ip=203.0.113.2\\n";
+        }
+        return exec(command, args, options);
+      };
+    `);
+    const res = child_process.spawnSync(process.execPath, ["--require", mockCurl, CLI, "status"], {
+      env: { ...sb.env, OPENCODE_BIN: process.execPath }, encoding: "utf8", timeout: 15000,
+    });
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+    assert.ok(res.stdout.includes("tor exit   : 203.0.113.77"), res.stdout);
+  } finally {
+    fs.rmSync(sb.root, { recursive: true, force: true });
+  }
+});
+
 test("legacy Tor configuration migrates to direct manual mode", () => {
   const sb = makeSandbox();
   try {
@@ -741,7 +776,7 @@ test("legacy Tor configuration migrates to direct manual mode", () => {
       const exec = child.execFileSync;
       child.execFileSync = (command, args, options) => {
         if (command === "curl" || command === "curl.exe") {
-          if (args.includes("--proxy")) process.exit(42);
+          if (args.includes("--proxy")) { const e = new Error("mock curl: proxy refused"); e.code = 42; throw e; }
           return "ip=203.0.113.2\\n";
         }
         return exec(command, args, options);
@@ -839,7 +874,7 @@ function writeMockCurl(sb, ip) {
     const exec = child.execFileSync;
     child.execFileSync = (command, args, options) => {
       if (command === "curl" || command === "curl.exe") {
-        if (args.includes("--proxy")) process.exit(42);
+        if (args.includes("--proxy")) { const e = new Error("mock curl: proxy refused"); e.code = 42; throw e; }
         return "ip=${ip}\\n";
       }
       return exec(command, args, options);

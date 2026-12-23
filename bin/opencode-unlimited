@@ -1063,6 +1063,7 @@ function cmdSeqSync() {
 async function cmdUnblock(args = []) {
   step("==> unblock (free-limit recovery)");
   const cfg = getConfig();
+  if (cfg.ipMode === "tor") info("tor is on: try 'opencode-unlimited tor rotate' first (new exit, no router restart)");
   syncSeqCounters();
   const manual = !cfg.proxy && (!Array.isArray(cfg.proxyPool) || !cfg.proxyPool.length);
   const lastIp = String(cfg.lastIp || "").trim();
@@ -1996,6 +1997,7 @@ async function cmdStatus() {
   info(`egress ip  : ${await getEgressIp(cfg.proxy)}`);
   info(`ipMode     : ${cfg.ipMode}`);
   info(`upstream   : ${cfg.proxy || "none (manual)"}`);
+  if (cfg.ipMode === "tor" && cfg.torExit) info(`tor exit   : ${cfg.torExit}`);
   const pid = getBridgePid();
   if (pid > 0) {
     info(`bridge     : running (pid ${pid}, port ${cfg.bridgePort})`);
