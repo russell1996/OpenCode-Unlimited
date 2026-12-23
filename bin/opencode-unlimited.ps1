@@ -78,6 +78,12 @@ function Get-Config([switch]$Dry) {
         proxyIndex   = 0
         bridgePort   = $script:DefaultBridgePort
         ipMode       = "manual"
+        torSocksPort = 0
+        torControlPort = 0
+        torMode      = ""
+        torHosts     = @()
+        torExit      = ""
+        torExitAt    = ""
         rotateDb     = $false
         lastIp       = ""
         lastBucket   = ""
@@ -91,7 +97,7 @@ function Get-Config([switch]$Dry) {
         }
     }
     # Upgrade configurations from the removed routing mode.
-    if ($cfg.ipMode -eq "tor") {
+    if ($cfg.ipMode -eq "tor" -and -not $cfg.torSocksPort) {
         $cfg.proxy = ""
         $cfg.ipMode = "manual"
         $cfg.lastIp = ""
@@ -518,6 +524,10 @@ function Start-Bridge($cfg) {
     if (-not $node) { Write-Bad "node not found on PATH, bridge cannot start"; return $false }
     if (-not (Test-Path $script:BridgeJs)) { Write-Bad "bridge script missing: $script:BridgeJs"; return $false }
     $argList = @($script:BridgeJs, "--listen", ("127.0.0.1:" + $cfg.bridgePort), "--upstream", $cfg.proxy, "--log", $script:LogFile)
+    if ($cfg.ipMode -eq "tor") {
+        $hosts = if ($cfg.torHosts -and @($cfg.torHosts).Count -gt 0) { @($cfg.torHosts) -join "," } else { "opencode.ai" }
+        $argList += @("--tor-hosts", $hosts)
+    }
     $proc = Start-Process -FilePath $node.Source -ArgumentList $argList -WindowStyle Hidden -PassThru
     Write-TextFile $script:PidFile ([string]$proc.Id)
     Write-TextFile $script:BridgeUpstreamFile ([string]$cfg.proxy)
@@ -1182,6 +1192,7 @@ function Cmd-Unblock {
     Write-Step "==> unblock (free-limit recovery)"
     $null = Invoke-SeqSyncStep
     $cfg = Get-Config
+    if ($cfg.ipMode -eq "tor") { Write-Info "tor is on: try 'opencode-unlimited tor rotate' first (new exit, no router restart)" }
     $manual = -not $cfg.proxy -and @(Get-ProxyPool $cfg).Count -eq 0
     $lastIp = [string]$cfg.lastIp
     $ipNow = Get-EgressIp $cfg.proxy -Force
@@ -1486,6 +1497,7 @@ function Cmd-Status {
     Write-Info ("egress ip  : " + (Get-EgressIp $cfg.proxy))
     Write-Info ("ipMode     : " + $cfg.ipMode)
     Write-Info ("upstream   : " + $(if ($cfg.proxy) { $cfg.proxy } else { "none (manual)" }))
+    if ($cfg.ipMode -eq "tor" -and $cfg.torExit) { Write-Info ("tor exit   : " + $cfg.torExit) }
     $bridgePid = Get-BridgePid
     if ($bridgePid -gt 0 -and (Get-Process -Id $bridgePid -ErrorAction SilentlyContinue)) {
         Write-Info ("bridge     : running (pid " + $bridgePid + ", port " + $cfg.bridgePort + ")")
@@ -1621,6 +1633,418 @@ function Cmd-Proxy {
             Restart-Service
             Start-Sleep -Seconds 1
             Write-Info ("egress ip via proxy: " + (Get-EgressIp $cfg.proxy))
+        }
+    }
+}
+
+# ----------------- Tor mode -----------------
+
+function Test-TcpPort([int]$Port, [int]$TimeoutMs = 600) {
+    try {
+        $client = New-Object System.Net.Sockets.TcpClient
+        $async = $client.BeginConnect("127.0.0.1", $Port, $null, $null)
+        if (-not $async.AsyncWaitHandle.WaitOne($TimeoutMs)) { $client.Close(); return $false }
+        $ok = $client.Connected
+        $client.Close()
+        return $ok
+    } catch { return $false }
+}
+
+function Get-FreeTcpPort {
+    $listener = New-Object System.Net.Sockets.TcpListener((New-Object System.Net.IPEndPoint([System.Net.IPAddress]::Loopback, 0)))
+    $listener.Start()
+    $port = [int]$listener.LocalEndpoint.Port
+    $listener.Stop()
+    return $port
+}
+
+function Find-TorBinary {
+    $candidates = @()
+    if ($env:TOR_BIN) { $candidates += $env:TOR_BIN }
+    if ($env:TOR_PATH) { $candidates += $env:TOR_PATH }
+    $cmd = Get-Command tor.exe -ErrorAction SilentlyContinue
+    if ($cmd) { $candidates += $cmd.Source }
+    $cmd = Get-Command tor -ErrorAction SilentlyContinue
+    if ($cmd) { $candidates += $cmd.Source }
+    $candidates += @(
+        (Join-Path $env:LOCALAPPDATA "Tor\tor.exe"),
+        (Join-Path $env:LOCALAPPDATA "Tor Browser\Browser\TorBrowser\Tor\tor.exe"),
+        (Join-Path $env:ProgramFiles "Tor\tor.exe"),
+        (Join-Path $env:ProgramFiles "Tor Browser\Browser\TorBrowser\Tor\tor.exe"),
+        (Join-Path $script:UserHome "scoop\shims\tor.exe"),
+        "C:\ProgramData\chocolatey\bin\tor.exe"
+    )
+    foreach ($c in $candidates) { if ($c -and (Test-Path $c)) { return $c } }
+    return ""
+}
+
+function Get-TorState {
+    $pidFile = Join-Path $script:ConfigDir "unlimited-tor.pid"
+    $metaFile = Join-Path $script:ConfigDir "unlimited-tor.json"
+    if (Test-Path $pidFile) {
+        $raw = Read-TextFile $pidFile
+        $torPid = 0
+        if ($raw -and $raw.Trim() -match "^\d+$") { $torPid = [int]$raw.Trim() }
+        if ($torPid -gt 0 -and (Get-Process -Id $torPid -ErrorAction SilentlyContinue) -and (Test-Path $metaFile)) {
+            $meta = Get-Json $metaFile
+            if ($meta -and $meta.socksPort -and (Test-TcpPort ([int]$meta.socksPort) 600)) {
+                return @{ running = $true; mode = "managed"; pid = $torPid; host = "127.0.0.1"; socksPort = [int]$meta.socksPort; controlPort = [int]$meta.controlPort; cookieFile = (Join-Path $script:ConfigDir "tor-data\control_auth_cookie") }
+            }
+        }
+    }
+    if (Test-TcpPort 9050 600) {
+        return @{ running = $true; mode = "system"; pid = 0; host = "127.0.0.1"; socksPort = 9050; controlPort = $(if (Test-TcpPort 9051 300) { 9051 } else { 0 }); cookieFile = "" }
+    }
+    if (Test-TcpPort 9150 600) {
+        return @{ running = $true; mode = "browser"; pid = 0; host = "127.0.0.1"; socksPort = 9150; controlPort = $(if (Test-TcpPort 9151 300) { 9151 } else { 0 }); cookieFile = "" }
+    }
+    return @{ running = $false; mode = "stopped"; pid = 0; host = "127.0.0.1"; socksPort = 0; controlPort = 0; cookieFile = "" }
+}
+
+function Invoke-TorControl([int]$Port, [string[]]$Commands, [string]$CookieFile = "") {
+    if ($Port -le 0) { return @{ ok = $false; Lines = @() } }
+    try {
+        $client = New-Object System.Net.Sockets.TcpClient
+        $async = $client.BeginConnect("127.0.0.1", $Port, $null, $null)
+        if (-not $async.AsyncWaitHandle.WaitOne(3000)) { $client.Close(); return @{ ok = $false; Lines = @() } }
+        $client.EndConnect($async)
+        $stream = $client.GetStream()
+        $stream.ReadTimeout = 3000
+        $stream.WriteTimeout = 3000
+        $auth = 'AUTHENTICATE ""'
+        if ($CookieFile -and (Test-Path $CookieFile)) {
+            try {
+                $hex = [BitConverter]::ToString([System.IO.File]::ReadAllBytes($CookieFile)).Replace("-", "")
+                $auth = "AUTHENTICATE " + $hex
+            } catch {}
+        }
+        $writer = New-Object System.IO.StreamWriter($stream)
+        $writer.NewLine = "`r`n"
+        foreach ($line in @($auth) + $Commands + @("QUIT")) { $writer.WriteLine($line) }
+        $writer.Flush()
+        $reader = New-Object System.IO.StreamReader($stream)
+        $raw = ""
+        $deadline = (Get-Date).AddSeconds(3)
+        while ((Get-Date) -lt $deadline) {
+            if ($stream.DataAvailable) {
+                $ch = $reader.Read()
+                if ($ch -lt 0) { break }
+                $raw += [char]$ch
+            } else {
+                Start-Sleep -Milliseconds 50
+            }
+        }
+        $client.Close()
+        $ok = $raw.Contains("250 OK") -or $raw.Contains("250-")
+        return @{ ok = $ok; Lines = @($raw -split "`r?`n" | Where-Object { $_ -ne "" }) }
+    } catch {
+        return @{ ok = $false; Lines = @() }
+    }
+}
+
+function Invoke-TorNewnym($state) {
+    if (-not $state.controlPort -or $state.controlPort -le 0) { return $false }
+    $res = Invoke-TorControl $state.controlPort @("SIGNAL NEWNYM") $state.cookieFile
+    if (-not $res.ok) { return $false }
+    $authOk = @($res.Lines | Where-Object { $_ -like "250 *" }).Count -gt 0
+    $refused = @($res.Lines | Where-Object { $_ -like "515 *" -or $_ -like "514 *" }).Count -gt 0
+    return ($authOk -and -not $refused)
+}
+
+function Invoke-TorBootstrapProgress($state) {
+    $res = Invoke-TorControl $state.controlPort @("GETINFO status/bootstrap-phase") $state.cookieFile
+    foreach ($line in $res.Lines) {
+        if ($line -match "PROGRESS=(\d+)") {
+            $summary = ""
+            if ($line -match 'SUMMARY="([^"]*)"') { $summary = $Matches[1] }
+            return @{ progress = [int]$Matches[1]; summary = $summary }
+        }
+    }
+    return $null
+}
+
+function Wait-TorBootstrapped($state, [int]$TimeoutMs) {
+    if (-not $state.running) { return $null }
+    if (-not $state.controlPort -or $state.controlPort -le 0) { return @{ progress = 100; summary = "no control port, assumed ready" } }
+    $deadline = (Get-Date).AddMilliseconds($TimeoutMs)
+    while ((Get-Date) -lt $deadline) {
+        $boot = Invoke-TorBootstrapProgress $state
+        if ($boot -and $boot.progress -ge 100) { return $boot }
+        Start-Sleep -Seconds 1
+    }
+    return $null
+}
+
+function Start-TorManaged {
+    $bin = Find-TorBinary
+    if (-not $bin) { Write-Bad ("tor binary not found (scoop install tor)"); return $null }
+    $dataDir = Join-Path $script:ConfigDir "tor-data"
+    if (-not (Test-Path $dataDir)) { New-Item -ItemType Directory -Path $dataDir -Force | Out-Null }
+    $socksPort = 19050
+    if (Test-TcpPort 19050 250) { $socksPort = Get-FreeTcpPort }
+    $controlPort = 19051
+    if (Test-TcpPort 19051 250) { $controlPort = Get-FreeTcpPort }
+    $rc = Join-Path $script:ConfigDir "unlimited-torrc"
+    $defaults = Join-Path $script:ConfigDir "unlimited-torrc.defaults"
+    $log = Join-Path $script:ConfigDir "unlimited-tor.log"
+    $pidFile = Join-Path $script:ConfigDir "unlimited-tor.pid"
+    $metaFile = Join-Path $script:ConfigDir "unlimited-tor.json"
+    Write-TextFile $defaults ""
+    Write-TextFile $rc (@(
+        "SocksPort 127.0.0.1:$socksPort IsolateSOCKSAuth",
+        "ControlPort 127.0.0.1:$controlPort",
+        "CookieAuthentication 1",
+        "DataDirectory $dataDir",
+        "Log notice file $log"
+    ) -join "`r`n")
+    $proc = Start-Process -FilePath $bin -ArgumentList @("-f", $rc, "--defaults-torrc", $defaults) -WindowStyle Hidden -PassThru
+    Write-TextFile $pidFile ([string]$proc.Id)
+    Write-TextFile $metaFile (@{ socksPort = $socksPort; controlPort = $controlPort; startedAt = (Get-Date).ToUniversalTime().ToString("o") } | ConvertTo-Json)
+    $deadline = (Get-Date).AddSeconds(60)
+    while ((Get-Date) -lt $deadline) {
+        if ($proc.HasExited) {
+            Write-Bad ("tor exited during startup, see " + $log)
+            Remove-Item $pidFile -Force -ErrorAction SilentlyContinue
+            return $null
+        }
+        if (Test-Path $log) {
+            $tail = Get-Content $log -Tail 5 -ErrorAction SilentlyContinue
+            if ($tail -match "Bootstrapped 100%") {
+                return @{ running = $true; mode = "managed"; pid = $proc.Id; host = "127.0.0.1"; socksPort = $socksPort; controlPort = $controlPort; cookieFile = (Join-Path $dataDir "control_auth_cookie") }
+            }
+        }
+        Start-Sleep -Milliseconds 500
+    }
+    Write-Bad ("tor bootstrap timed out after 60s, see " + $log)
+    Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+    Remove-Item $pidFile -Force -ErrorAction SilentlyContinue
+    return $null
+}
+
+function Stop-TorManaged {
+    $pidFile = Join-Path $script:ConfigDir "unlimited-tor.pid"
+    if (Test-Path $pidFile) {
+        $raw = Read-TextFile $pidFile
+        $torPid = 0
+        if ($raw -and $raw.Trim() -match "^\d+$") { $torPid = [int]$raw.Trim() }
+        if ($torPid -gt 0) { Stop-Process -Id $torPid -Force -ErrorAction SilentlyContinue }
+        Remove-Item $pidFile -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Add-EgressRecordIp([string]$Ip, [int]$Status, [int]$RetryAfter) {
+    if (-not $Ip -or $Ip -eq "unavailable") { return }
+    $helper = Join-Path $script:Root "lib\egress.js"
+    if (-not (Test-Path $helper)) { return }
+    $env:UNLIMITED_EGRESS_IP = $Ip
+    Invoke-NodeHelper $helper @("record", [string]$Status, [string]$RetryAfter) | Out-Null
+    Remove-Item Env:\UNLIMITED_EGRESS_IP -ErrorAction SilentlyContinue
+}
+
+function Invoke-TorProbe([string]$SocksHost, [int]$SocksPort, [string]$Model) {
+    $curl = Get-Curl
+    if (-not $curl) { Write-Bad "curl not found, tor probing requires curl"; return -1 }
+    $body = '{"model":"' + $Model + '","messages":[{"role":"user","content":"ping"}],"max_tokens":1}'
+    $out = Invoke-Curl @("-s", "-o", "NUL", "-w", "%{http_code}", "--max-time", "60", "--socks5-hostname", ($SocksHost + ":" + $SocksPort), $script:Gateway, "-H", "Content-Type: application/json", "-d", $body)
+    if ($out -and $out.Trim() -match "^\d{3}$") { return [int]$out.Trim() }
+    return 0
+}
+
+function Wait-TorExitChange([string]$SocksHost, [int]$SocksPort, [string]$OldIp, [int]$TimeoutMs) {
+    $deadline = (Get-Date).AddMilliseconds($TimeoutMs)
+    while ((Get-Date) -lt $deadline) {
+        Start-Sleep -Seconds 2
+        $ip = Get-EgressIp ("socks5h://" + $SocksHost + ":" + $SocksPort) -Force
+        if ($ip -and $ip -ne "unavailable" -and $ip -ne $OldIp) { return $ip }
+    }
+    return ""
+}
+
+function Cmd-TorOff {
+    $cfg = Get-Config
+    $state = Get-TorState
+    Stop-Bridge
+    if ($state.running -and $state.mode -eq "managed") {
+        Stop-TorManaged
+        Write-Ok "managed tor stopped"
+    } elseif ($state.running) {
+        Write-Info ("leaving " + $state.mode + " tor running (not started by this tool)")
+    }
+    $cfg.proxy = ""
+    $cfg.ipMode = "manual"
+    $cfg.torExit = ""
+    $cfg.torExitAt = ""
+    Save-Config $cfg
+    Apply-Proxy $cfg | Out-Null
+    Restart-Service
+    $ip = Get-EgressIp "" -Force
+    Write-Ok ("tor off, direct egress" + $(if ($ip -and $ip -ne "unavailable") { " (" + $ip + ")" } else { "" }))
+}
+
+function Cmd-Tor {
+    $cfg = Get-Config
+    $sub = if ($Rest.Count -ge 1) { $Rest[0].ToLower() } else { "status" }
+    $tries = 10
+    $probeModel = ""
+    $i = 1
+    while ($i -lt $Rest.Count) {
+        if ($Rest[$i] -eq "--tries" -or $Rest[$i] -eq "-t") {
+            $n = 0
+            if ($i + 1 -lt $Rest.Count -and [int]::TryParse($Rest[$i + 1], [ref]$n)) { $tries = $n }
+            $i += 2
+        } elseif ($Rest[$i] -eq "--model" -or $Rest[$i] -eq "-m") {
+            if ($i + 1 -lt $Rest.Count) { $probeModel = $Rest[$i + 1] }
+            $i += 2
+        } else {
+            $i += 1
+        }
+    }
+    if ($tries -lt 1) { $tries = 10 }
+    if (-not $probeModel) {
+        $m = ([string]$cfg.model -split "/")[-1]
+        if ($m -like "*-free") { $probeModel = $m } else { $probeModel = $script:DefaultModel }
+    }
+    switch ($sub) {
+        "off" {
+            Cmd-TorOff
+        }
+        "status" {
+            $state = Get-TorState
+            $bootstrap = $null
+            if ($state.running -and $state.controlPort -gt 0) { $bootstrap = Invoke-TorBootstrapProgress $state }
+            $bridgeUp = $false
+            $bp = Get-BridgePid
+            if ($bp -gt 0 -and (Get-Process -Id $bp -ErrorAction SilentlyContinue)) { $bridgeUp = $true }
+            $exitIp = ""
+            if ($state.running -and $state.socksPort -gt 0) { $exitIp = Get-EgressIp ("socks5h://127.0.0.1:" + $state.socksPort) -Force }
+            $directIp = Get-EgressIp "" -Force
+            Write-Info ("ipMode    : " + $cfg.ipMode)
+            Write-Info ("tor       : " + $(if ($state.running) { $state.mode + $(if ($state.pid -gt 0) { " (pid " + $state.pid + ")" } else { "" }) + " (socks 127.0.0.1:" + $state.socksPort + ")" } else { "stopped" }))
+            if ($bootstrap) { Write-Info ("bootstrap : " + $bootstrap.progress + "% " + $bootstrap.summary) }
+            $hosts = if ($cfg.torHosts -and @($cfg.torHosts).Count -gt 0) { @($cfg.torHosts) -join "," } else { "opencode.ai" }
+            Write-Info ("bridge    : " + $(if ($bridgeUp) { "up (split: " + $hosts + ")" } else { "down" }))
+            Write-Info ("tor exit  : " + $(if ($exitIp -and $exitIp -ne "unavailable") { $exitIp } elseif ($cfg.torExit) { $cfg.torExit } else { "unknown" }))
+            Write-Info ("direct ip : " + $(if ($directIp -and $directIp -ne "unavailable") { $directIp } else { "unknown" }))
+        }
+        "on" {
+            $bp = Get-BridgePid
+            if ($cfg.ipMode -eq "tor" -and $bp -gt 0 -and (Get-Process -Id $bp -ErrorAction SilentlyContinue)) {
+                Write-Info ("tor already on, exit " + $(if ($cfg.torExit) { $cfg.torExit } else { "unknown" }))
+                Write-Info "if free models refuse, run: opencode-unlimited tor rotate"
+                return
+            }
+            if ($cfg.ipMode -eq "proxy" -or $cfg.ipMode -eq "warp") {
+                Write-Bad ("another route is active (" + $cfg.ipMode + "), run 'proxy off' or 'warp off' first")
+                return
+            }
+            $state = Get-TorState
+            if (-not $state.running) {
+                Write-Step "starting managed tor"
+                $state = Start-TorManaged
+                if (-not $state) { return }
+                $cfg.torMode = "managed"
+            } else {
+                $cfg.torMode = $state.mode
+                Write-Info ("using " + $state.mode + " tor (socks 127.0.0.1:" + $state.socksPort + ")")
+                if ($state.mode -ne "managed") {
+                    $boot = Wait-TorBootstrapped $state 60000
+                    if (-not $boot) { Write-Bad "tor bootstrap did not complete, aborting"; return }
+                }
+            }
+            $socksHost = [string]$state.host
+            $socksPort = [int]$state.socksPort
+            Write-Step ("hunting for an open free-model exit (max " + $tries + ")")
+            $directBefore = Get-EgressIp "" -Force
+            $found = $false
+            $foundIp = ""
+            $foundAttempt = 0
+            for ($attempt = 1; $attempt -le $tries -and -not $found; $attempt++) {
+                $exitIp = Get-EgressIp ("socks5h://" + $socksHost + ":" + $socksPort) -Force
+                $status = Invoke-TorProbe $socksHost $socksPort $probeModel
+                Write-Info ("attempt " + $attempt + "/" + $tries + ": exit " + $(if ($exitIp -and $exitIp -ne "unavailable") { $exitIp } else { "unknown" }) + " -> " + $status)
+                if ($status -eq 200) {
+                    $found = $true
+                    $foundIp = $(if ($exitIp -and $exitIp -ne "unavailable") { $exitIp } else { "" })
+                    $foundAttempt = $attempt
+                    break
+                }
+                if ($attempt -ge $tries) { break }
+                if ($exitIp -and $exitIp -ne "unavailable") { Add-EgressRecordIp $exitIp 429 0 }
+                $signaled = Invoke-TorNewnym $state
+                Write-Info $(if ($signaled) { "NEWNYM sent, waiting for a new exit" } else { "NEWNYM unavailable (no control port), waiting for a new exit" })
+                $null = Wait-TorExitChange $socksHost $socksPort $(if ($exitIp -and $exitIp -ne "unavailable") { $exitIp } else { "" }) 30000
+            }
+            if (-not $found) {
+                if ($cfg.torMode -eq "managed") { Stop-TorManaged }
+                Write-Bad ("no open tor exit after " + $tries + " attempts (shared exits' free pools are spent)")
+                Write-Info "options: wait for pools to reset, restart your router (opencode-unlimited unblock), or add your own proxy (opencode-unlimited proxy pool add socks5://...)"
+                return
+            }
+            if ($foundIp) { Add-EgressRecordIp $foundIp 200 0 }
+            $cfg.proxy = "socks5h://" + $socksHost + ":" + $socksPort
+            $cfg.ipMode = "tor"
+            $cfg.torSocksPort = $socksPort
+            $cfg.torControlPort = [int]$state.controlPort
+            if (-not $cfg.torHosts -or @($cfg.torHosts).Count -eq 0) { $cfg.torHosts = @("opencode.ai") }
+            $cfg.torExit = $foundIp
+            $cfg.torExitAt = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            $cfg.lastIp = $foundIp
+            Save-Config $cfg
+            if (-not (Apply-Proxy $cfg)) {
+                Stop-Bridge
+                if ($cfg.torMode -eq "managed") { Stop-TorManaged }
+                $cfg.proxy = ""
+                $cfg.ipMode = "manual"
+                $cfg.torExit = ""
+                Save-Config $cfg
+                Write-Bad "bridge upstream not answering after switch, rolled back to direct egress"
+                return
+            }
+            Restart-Service
+            $directAfter = Get-EgressIp "" -Force
+            if ($directBefore -and $directAfter -and $directBefore -ne "unavailable" -and $directAfter -ne "unavailable" -and $directBefore -ne $directAfter) {
+                Write-Warn2 ("direct egress changed unexpectedly: " + $directBefore + " -> " + $directAfter)
+            }
+            Write-Ok ("tor exit open: " + $foundIp + " (attempt " + $foundAttempt + "/" + $tries + ")")
+            Write-Ok "opencode.ai routed through tor, everything else direct"
+            Write-Info "new exit without router restart: opencode-unlimited tor rotate"
+        }
+        "rotate" {
+            if ($cfg.ipMode -ne "tor") { Write-Bad "tor is not on, run: opencode-unlimited tor on"; return }
+            $state = Get-TorState
+            if (-not $state.running) { Write-Bad "tor not running, run 'tor on' to recover"; return }
+            $socksHost = [string]$state.host
+            $socksPort = [int]$state.socksPort
+            $current = [string]$cfg.torExit
+            $rotated = $false
+            for ($attempt = 1; $attempt -le $tries -and -not $rotated; $attempt++) {
+                if (-not (Invoke-TorNewnym $state)) { Write-Bad "NEWNYM unavailable (no control port on this tor), cannot rotate"; return }
+                $exitIp = Wait-TorExitChange $socksHost $socksPort $current 30000
+                if (-not $exitIp) { $exitIp = Get-EgressIp ("socks5h://" + $socksHost + ":" + $socksPort) -Force }
+                $status = 0
+                if ($exitIp -and $exitIp -ne "unavailable") { $status = Invoke-TorProbe $socksHost $socksPort $probeModel }
+                Write-Info ("rotate " + $attempt + "/" + $tries + ": exit " + $(if ($exitIp -and $exitIp -ne "unavailable") { $exitIp } else { "unknown" }) + " -> " + $status)
+                if ($status -eq 200 -and $exitIp -and $exitIp -ne "unavailable") {
+                    Add-EgressRecordIp $exitIp 200 0
+                    $cfg.torExit = $exitIp
+                    $cfg.torExitAt = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+                    Save-Config $cfg
+                    Write-Ok ("new tor exit: " + $exitIp)
+                    $rotated = $true
+                    break
+                }
+                if ($exitIp -and $exitIp -ne "unavailable") {
+                    Add-EgressRecordIp $exitIp 429 0
+                    $current = $exitIp
+                }
+            }
+            if (-not $rotated) {
+                Write-Bad "all new exits spent, rolling back to direct egress"
+                Cmd-TorOff
+            }
+        }
+        default {
+            Write-Bad ("unknown tor subcommand: " + $sub + " (use on|off|rotate|status)")
         }
     }
 }
@@ -1846,6 +2270,7 @@ function Cmd-Help {
     Write-Info "proxy pool clear     empty the pool, upstream left as is"
     Write-Info "proxy next           jump to the next pooled proxy now"
     Write-Info "warp on|off|rotate   Cloudflare WARP path (optional)"
+    Write-Info "tor on|off|rotate|status  opencode.ai free models via tor (hunt for an open exit)"
     Write-Info "run <args...>        run opencode, rotate on free-limit"
     Write-Info "uninstall            remove plugin, slash commands, state"
 }
@@ -1872,6 +2297,7 @@ switch ($Command.ToLowerInvariant()) {
     "off" { Cmd-Off }
     "proxy" { Cmd-Proxy }
     "warp" { Cmd-Warp }
+    "tor" { Cmd-Tor }
     "run" { Cmd-Run }
     "doctor" { Cmd-Doctor }
     "uninstall" { Cmd-Uninstall }
