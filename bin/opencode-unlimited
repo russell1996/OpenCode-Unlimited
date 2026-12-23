@@ -735,6 +735,7 @@ function cmdHelp() {
   info("reid <id|path>       mint fresh session ids, keep every message");
   info("clear [path]         strip stored free-limit errors");
   info("verify [--fix]       session integrity check; --fix heals stale message seq counters");
+  info("seq-sync              heal stale message seq counters (opencode #53146); idempotent, safe while running");
   info("");
   info("install              register PATH, install the slash command");
   info("status               runtime, identity, network, bucket");
@@ -1007,9 +1008,58 @@ async function cmdUsage(args = [], recordIp = true) {
   info("use usage --check to test a real request or model to select an available provider");
 }
 
+// Heal stale event_sequence counters (opencode #53146) so the next session
+// rehydration cannot wedge on UNIQUE(session_id, seq).
+function syncSeqCounters() {
+  const dbPath = getDatabasePath();
+  if (!dbPath) return;
+  let db;
+  try {
+    db = new DatabaseSync(dbPath);
+    db.exec("pragma busy_timeout = 8000");
+    const result = dbTools.seqSync(db);
+    if (!result.skipped && result.fixed) {
+      info(`repaired ${result.fixed} stale message sequence counter(s) before recovery`);
+    }
+  } catch {
+    warn("sequence counters: could not check (database busy?)");
+  } finally {
+    if (db) {
+      try {
+        db.close();
+      } catch {
+        void 0;
+      }
+    }
+  }
+}
+
+function cmdSeqSync() {
+  step("==> syncing message sequence counters");
+  const dbPath = getDatabasePath();
+  if (!dbPath) {
+    bad("opencode.db not found");
+    return;
+  }
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec("pragma busy_timeout = 8000");
+    const result = dbTools.seqSync(db);
+    if (result.skipped) info("nothing to sync (no event_sequence table)");
+    else if (result.fixed) ok(`repaired ${result.fixed} stale message sequence counter(s)`);
+    else ok("all counters up to date");
+  } catch (err) {
+    bad(`seq-sync error: ${err.message}`);
+    process.exitCode = 1;
+  } finally {
+    db.close();
+  }
+}
+
 async function cmdUnblock(args = []) {
   step("==> unblock (free-limit recovery)");
   const cfg = getConfig();
+  syncSeqCounters();
   const manual = !cfg.proxy && (!Array.isArray(cfg.proxyPool) || !cfg.proxyPool.length);
   const lastIp = String(cfg.lastIp || "").trim();
   const ipNow = await getEgressIp(cfg.proxy, true);
@@ -1751,6 +1801,9 @@ async function main() {
       break;
     case "unblock":
       await cmdUnblock(rest);
+      break;
+    case "seq-sync":
+      cmdSeqSync();
       break;
     case "clear":
       cmdClear(rest);

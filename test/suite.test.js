@@ -762,3 +762,61 @@ test("verify ignores databases without an event_sequence table", () => {
     fs.rmSync(sb.root, { recursive: true, force: true });
   }
 });
+
+test("seqSync heals behind counters and is idempotent", () => {
+  const sb = makeSandbox();
+  try {
+    const dbTools = require(path.join(REPO, "lib", "db-tools.js"));
+    const db = new DatabaseSync(sb.dbPath);
+    db.exec(`
+      CREATE TABLE event_sequence (aggregate_id TEXT PRIMARY KEY, seq INTEGER NOT NULL, owner_id TEXT);
+      INSERT INTO session_message VALUES ('msg_a2', 'ses_a1', 'assistant', 50, 300, 300, '{}');
+      INSERT INTO event_sequence VALUES ('ses_a1', 5, NULL);
+      INSERT INTO event_sequence VALUES ('ses_b1', 1, NULL);
+    `);
+    const first = dbTools.seqSync(db);
+    assert.equal(first.fixed, 2, JSON.stringify(first));
+    const counters = JSON.parse(JSON.stringify(db.prepare("select aggregate_id, seq from event_sequence order by aggregate_id").all()));
+    assert.deepEqual(counters, [
+      { aggregate_id: "ses_a1", seq: 51 },
+      { aggregate_id: "ses_b1", seq: 2 },
+    ]);
+    const second = dbTools.seqSync(db);
+    assert.equal(second.fixed, 0, JSON.stringify(second));
+    db.close();
+  } finally {
+    fs.rmSync(sb.root, { recursive: true, force: true });
+  }
+});
+
+test("seqSync is a no-op without an event_sequence table", () => {
+  const sb = makeSandbox();
+  try {
+    const dbTools = require(path.join(REPO, "lib", "db-tools.js"));
+    const db = new DatabaseSync(sb.dbPath);
+    const res = dbTools.seqSync(db);
+    assert.deepEqual(res, { fixed: 0, skipped: true }, JSON.stringify(res));
+    db.close();
+  } finally {
+    fs.rmSync(sb.root, { recursive: true, force: true });
+  }
+});
+
+test("opencode-unlimited seq-sync repairs the db and stays quiet when clean", () => {
+  const sb = makeSandbox();
+  try {
+    seedStaleSeqCounters(sb);
+    const helper = path.join(REPO, "lib", "db-tools.js");
+    const run = () => child_process.spawnSync(process.execPath, [helper, "seq-sync", sb.dbPath], { env: sb.env, encoding: "utf8" });
+    const first = run();
+    assert.equal(first.status, 0, first.stderr || first.stdout);
+    assert.ok(first.stdout.includes("seq-sync: 2"), first.stdout);
+    const second = run();
+    assert.equal(second.status, 0, second.stderr || second.stdout);
+    assert.equal(second.stdout, "", "clean run must be silent");
+    const verify = child_process.spawnSync(process.execPath, [CLI, "verify"], { env: sb.env, encoding: "utf8" });
+    assert.ok(!verify.stdout.includes("stale message sequence counters"), verify.stdout);
+  } finally {
+    fs.rmSync(sb.root, { recursive: true, force: true });
+  }
+});

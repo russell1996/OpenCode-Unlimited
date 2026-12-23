@@ -745,6 +745,21 @@ function Cmd-Verify([switch]$Fix) {
     if (-not $fix -and $found) { Write-Info "run with -fix to repair the listed items" }
 }
 
+function Cmd-SeqSync {
+    Write-Step "==> syncing message sequence counters"
+    $out = Invoke-DbTool "seq-sync" ""
+    if (-not $out) { Write-Ok "all counters up to date"; return }
+    foreach ($line in @($out)) {
+        $text = ([string]$line).Trim()
+        if ($text) { Write-Ok $text }
+    }
+}
+
+function Invoke-SeqSyncStep {
+    $out = Invoke-DbTool "seq-sync" ""
+    if ($out) { Write-Info (@($out) -join " ") }
+}
+
 function Cmd-Clear {
     Write-Step "==> clearing stored limit errors"
     $target = Get-PathArg
@@ -1165,6 +1180,7 @@ function Invoke-ProbeBlock {
 
 function Cmd-Unblock {
     Write-Step "==> unblock (free-limit recovery)"
+    $null = Invoke-SeqSyncStep
     $cfg = Get-Config
     $manual = -not $cfg.proxy -and @(Get-ProxyPool $cfg).Count -eq 0
     $lastIp = [string]$cfg.lastIp
@@ -1816,6 +1832,7 @@ function Cmd-Help {
     Write-Info "reid <id|path>       mint fresh session ids, keep every message"
     Write-Info "clear [path]         strip stored free-limit errors"
     Write-Info "verify [-fix]        session integrity check; -fix heals stale message seq counters"
+    Write-Info "seq-sync             heal stale message seq counters; idempotent, safe while running"
     Write-Info ""
     Write-Info "install              register PATH, install the slash command"
     Write-Info "status               runtime, identity, network, bucket"
@@ -1837,6 +1854,7 @@ switch ($Command.ToLowerInvariant()) {
     "install" { Cmd-Install }
     "reset" { Cmd-Reset }
     "unblock" { Cmd-Unblock }
+    "seq-sync" { Cmd-SeqSync }
     "clear" { Cmd-Clear }
     "verify" { Cmd-Verify }
     "identity" { Cmd-Identity }
