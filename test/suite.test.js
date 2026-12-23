@@ -573,6 +573,66 @@ test("proxy-bridge split mode routes matched hosts via upstream and others direc
   }
 });
 
+test("tor lib: planNextStep, binary detection, free port, newnym via fake control port", async () => {
+  const sb = makeSandbox();
+  try {
+    const torLib = require(path.join(REPO, "lib", "tor.js"));
+
+    assert.equal(torLib.planNextStep({ status: 200, attempt: 1, maxTries: 10 }), "ok");
+    assert.equal(torLib.planNextStep({ status: 429, attempt: 1, maxTries: 10 }), "newnym");
+    assert.equal(torLib.planNextStep({ status: 0, attempt: 10, maxTries: 10 }), "rollback");
+
+    const fakeBin = path.join(sb.root, "fake-tor");
+    fs.writeFileSync(fakeBin, "#!/bin/sh\nexit 0\n");
+    fs.chmodSync(fakeBin, 0o755);
+    const prevTorBin = process.env.TOR_BIN;
+    process.env.TOR_BIN = fakeBin;
+    try {
+      assert.equal(torLib.findTorBinary(), fakeBin);
+    } finally {
+      if (prevTorBin === undefined) delete process.env.TOR_BIN;
+      else process.env.TOR_BIN = prevTorBin;
+    }
+
+    const busy = net.createServer();
+    await new Promise((r) => busy.listen(0, "127.0.0.1", r));
+    const busyPort = busy.address().port;
+    const freePort = await torLib.findFreePort(busyPort);
+    assert.notEqual(freePort, busyPort);
+    await new Promise((r) => busy.close(r));
+
+    const ctrl = net.createServer((s) => {
+      s.on("data", () => { s.write("250 OK\r\n250 OK\r\n"); s.end(); });
+    });
+    await new Promise((r) => ctrl.listen(0, "127.0.0.1", r));
+    assert.equal(await torLib.sendNewnym(ctrl.address().port, ""), true);
+
+    const ctrlBad = net.createServer((s) => {
+      s.on("data", () => { s.write("551 unknown command\r\n551 unknown command\r\n"); s.end(); });
+    });
+    await new Promise((r) => ctrlBad.listen(0, "127.0.0.1", r));
+    assert.equal(await torLib.sendNewnym(ctrlBad.address().port, ""), false);
+    await new Promise((r) => ctrl.close(r));
+    await new Promise((r) => ctrlBad.close(r));
+
+    const ctrlBoot = net.createServer((s) => {
+      s.on("data", () => {
+        s.write('250-status/bootstrap-phase=PROGRESS=100 TAG="done" SUMMARY="Done"\r\n250 OK\r\n');
+        s.end();
+      });
+    });
+    await new Promise((r) => ctrlBoot.listen(0, "127.0.0.1", r));
+    const boot = await torLib.waitBootstrapped({ running: true, controlPort: ctrlBoot.address().port, cookieFile: "" });
+    assert.equal(boot.progress, 100);
+    await new Promise((r) => ctrlBoot.close(r));
+    await assert.rejects(torLib.waitBootstrapped({ running: false }), /not running/);
+    const assumedReady = await torLib.waitBootstrapped({ running: true, controlPort: 0 });
+    assert.equal(assumedReady.progress, 100);
+  } finally {
+    fs.rmSync(sb.root, { recursive: true, force: true });
+  }
+});
+
 test("legacy Tor configuration migrates to direct manual mode", () => {
   const sb = makeSandbox();
   try {
