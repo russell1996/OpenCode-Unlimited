@@ -102,6 +102,7 @@ Follow these steps:
 | `opencode-unlimited proxy pool add <url>` | Add a proxy to the auto-rotation pool |
 | `opencode-unlimited proxy next` | Rotate to next pooled proxy immediately |
 | `opencode-unlimited warp on\|off\|rotate` | Manage Cloudflare WARP proxy routing |
+| `opencode-unlimited tor on\|off\|rotate\|status` | Route opencode.ai free models through Tor with an automatic hunt for an open exit; `off` restores direct egress exactly |
 | `opencode-unlimited run <args...>` | Run OpenCode CLI with automatic rotation on limit hit |
 | `opencode-unlimited uninstall` | Cleanly remove slash commands, plugin, and state |
 
@@ -152,6 +153,29 @@ SOCKS5 proxies automatically connect through a lightweight local proxy bridge. P
 
 ---
 
+## How Tor Mode Works
+
+`tor on` routes **only `opencode.ai`** (and `models.opencode.ai`) through Tor; every other request
+(your own providers, e.g. `alem`) keeps going direct — the local bridge splits by host.
+
+Public Tor exits are shared by the whole network, so their free-quota pools are usually spent.
+That is why `tor on` does not switch you over blindly: it probes a real free-model request through
+the current exit and rotates (NEWNYM) until it finds one that answers 200 (up to `--tries`,
+default 10). Only after that it starts the bridge, points the service at it, and restarts it.
+If all exits are spent, it rolls back and tells you — nothing is left half-configured.
+
+- `tor on [--tries N] [--model M]` — start/adopt Tor, hunt for an open exit, switch over.
+- `tor rotate` — NEWNYM + hunt again, **no service restart**, no router restart.
+- `tor off` — always works: stops the bridge and the managed Tor, clears the service proxy env,
+  verifies direct egress. Your own Tor (system/browser) is never touched.
+- `tor status [--json]` — Tor/bridge state, current exit vs direct IP.
+
+The exit found by the hunt is recorded in the egress ledger like any other block.
+VS Code: the bundled extension (`vscode/`) adds a status-bar control and
+`OpenCode Unlimited: Tor ...` palette commands that wrap the same CLI.
+
+---
+
 ## What `reset` Modifies
 
 1. **Virtual Device Identity**: Generates a local virtual device ID stored in `~/.config/opencode/unlimited-identity.json`. It never touches `/etc/machine-id` or system registries.
@@ -170,6 +194,7 @@ SOCKS5 proxies automatically connect through a lightweight local proxy bridge. P
 - **`reset` reports `ip unchanged`**: Check your public IP after restarting the router or reconnecting to your VPN, proxy, or hotspot.
 - **Sessions command displays nothing for a directory**: Run `opencode-unlimited doctor` to check detected database paths. Directory matching is case-insensitive.
 - **Session wedged with `UNIQUE constraint failed: session_message.session_id, seq`**: OpenCode's per-session sequence counter (`event_sequence`) fell behind the stored messages (upstream opencode issue #53146). Run `opencode-unlimited seq-sync` (or `verify --fix`) to heal the counters, then restart the OpenCode client so the runners rehydrate the repaired values. To prevent recurrence, keep the `opencode-seq-sync` systemd user timer running (`systemctl --user enable --now opencode-seq-sync.timer`) — it re-syncs stale counters every 30 seconds while the server is live, so any future restart or session reload rehydrates a fresh counter.
+- **Free models 429 through Tor (or Tor was on before and everything broke)**: Old Tor exits are shared and their free pools are spent. Run `tor rotate`; if all new exits are spent too, `tor off` restores direct egress, then use `unblock` (router) or your own proxy (`proxy pool add socks5://...`) — private exits are not shared, so they stay open longer.
 
 ---
 
